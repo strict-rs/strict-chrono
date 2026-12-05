@@ -1,6 +1,6 @@
 //! Consumer-owned registry for `just x <name>` commands.
 
-use template_stask::ExtensionCommandSet;
+use template_stask::RegistryResult;
 
 /// Build this repository's intentionally empty extension registry.
 ///
@@ -8,6 +8,10 @@ use template_stask::ExtensionCommandSet;
 ///
 /// Returns a typed registration error if the controlled `x` router metadata
 /// is invalid.
-pub fn commands() -> template_stask::Result<ExtensionCommandSet> {
+#[allow(
+  clippy::single_call_fn,
+  reason = "keeps consumer-owned registry construction available to the guarded runner and its registry contract test"
+)]
+pub fn commands() -> RegistryResult<()> {
   template_stask::empty_registry("rust-template extensions")
 }

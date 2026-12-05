@@ -1,3 +1,3 @@
-## Style
+## Assertions
 
-Library layer — kept mergeable with upstream `chronotope/chrono`. `#[test]`/`#[wasm_bindgen_test]` functions returning `()`, `assert_eq!`/`assert!`, `unwrap()`, and the module-level `#[allow(dead_code)]` on the cfg-conditional `DATE_PATH` are intentional upstream idioms; do not convert them to the strict `Result<(), TestFailure>` + `ensure*` vocabulary.
+Use the workspace's typed assertions. Retain the original platform sample, conversion result, and underlying error when checking a failed clock conversion. Keep platform-specific cases gated by the platform's capabilities.

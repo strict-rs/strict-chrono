@@ -3,6 +3,11 @@
 use core::marker::PhantomData;
 use core::mem::size_of;
 
+use ::rkyv::Archived;
+use ::rkyv::primitive::ArchivedUsize;
+use strict_test_support::ComparisonFailure;
+use strict_test_support::ensure_eq;
+
 use crate::DateTime;
 use crate::FixedOffset;
 use crate::IsoWeek;
@@ -13,45 +18,39 @@ use crate::NaiveTime;
 use crate::TimeDelta;
 use crate::Utc;
 use crate::Weekday;
+use crate::rkyv as archive;
 
 #[test]
 fn rkyv_feature_exposes_every_archived_type() {
-  let _: PhantomData<crate::rkyv::ArchivedTimeDelta> = PhantomData::<::rkyv::Archived<TimeDelta>>;
-  let _: PhantomData<crate::rkyv::ArchivedDuration> = PhantomData::<::rkyv::Archived<TimeDelta>>;
-  let _: PhantomData<crate::rkyv::ArchivedNaiveDate> = PhantomData::<::rkyv::Archived<NaiveDate>>;
-  let _: PhantomData<crate::rkyv::ArchivedNaiveTime> = PhantomData::<::rkyv::Archived<NaiveTime>>;
-  let _: PhantomData<crate::rkyv::ArchivedNaiveDateTime> = PhantomData::<::rkyv::Archived<NaiveDateTime>>;
-  let _: PhantomData<crate::rkyv::ArchivedIsoWeek> = PhantomData::<::rkyv::Archived<IsoWeek>>;
-  let _: PhantomData<crate::rkyv::ArchivedUtc> = PhantomData::<::rkyv::Archived<Utc>>;
-  let _: PhantomData<crate::rkyv::ArchivedFixedOffset> = PhantomData::<::rkyv::Archived<FixedOffset>>;
-  let _: PhantomData<crate::rkyv::ArchivedMonth> = PhantomData::<::rkyv::Archived<Month>>;
-  let _: PhantomData<crate::rkyv::ArchivedWeekday> = PhantomData::<::rkyv::Archived<Weekday>>;
-  let _: PhantomData<crate::rkyv::ArchivedDateTime<Utc>> = PhantomData::<::rkyv::Archived<DateTime<Utc>>>;
-  let _: PhantomData<crate::rkyv::ArchivedDateTime<FixedOffset>> = PhantomData::<::rkyv::Archived<DateTime<FixedOffset>>>;
+  let _: PhantomData<archive::ArchivedTimeDelta> = PhantomData::<Archived<TimeDelta>>;
+  let _: PhantomData<archive::ArchivedDuration> = PhantomData::<Archived<TimeDelta>>;
+  let _: PhantomData<archive::ArchivedNaiveDate> = PhantomData::<Archived<NaiveDate>>;
+  let _: PhantomData<archive::ArchivedNaiveTime> = PhantomData::<Archived<NaiveTime>>;
+  let _: PhantomData<archive::ArchivedNaiveDateTime> = PhantomData::<Archived<NaiveDateTime>>;
+  let _: PhantomData<archive::ArchivedIsoWeek> = PhantomData::<Archived<IsoWeek>>;
+  let _: PhantomData<archive::ArchivedUtc> = PhantomData::<Archived<Utc>>;
+  let _: PhantomData<archive::ArchivedFixedOffset> = PhantomData::<Archived<FixedOffset>>;
+  let _: PhantomData<archive::ArchivedMonth> = PhantomData::<Archived<Month>>;
+  let _: PhantomData<archive::ArchivedWeekday> = PhantomData::<Archived<Weekday>>;
+  let _: PhantomData<archive::ArchivedDateTime<Utc>> = PhantomData::<Archived<DateTime<Utc>>>;
+  let _: PhantomData<archive::ArchivedDateTime<FixedOffset>> = PhantomData::<Archived<DateTime<FixedOffset>>>;
 }
 
 #[test]
-#[cfg(feature = "rkyv-16")]
-fn rkyv_uses_explicit_16_bit_archived_pointers() {
-  assert_eq!(size_of::<::rkyv::primitive::ArchivedUsize>(), 2);
-}
-
-#[test]
-#[cfg(feature = "rkyv-32")]
-fn rkyv_uses_explicit_32_bit_archived_pointers() {
-  assert_eq!(size_of::<::rkyv::primitive::ArchivedUsize>(), 4);
-}
-
-#[test]
-#[cfg(feature = "rkyv-64")]
-fn rkyv_uses_explicit_64_bit_archived_pointers() {
-  assert_eq!(size_of::<::rkyv::primitive::ArchivedUsize>(), 8);
-}
-
-#[test]
-#[cfg(not(any(feature = "rkyv-16", feature = "rkyv-32", feature = "rkyv-64")))]
-fn rkyv_base_uses_32_bit_archived_pointers() {
-  assert_eq!(size_of::<::rkyv::primitive::ArchivedUsize>(), 4);
+fn archived_pointer_width_follows_the_selected_profile() -> Result<(), ComparisonFailure<usize, usize>> {
+  let expected = if cfg!(feature = "rkyv-16") {
+    2
+  } else if cfg!(feature = "rkyv-64") {
+    8
+  } else {
+    4
+  };
+  ensure_eq(
+    size_of::<ArchivedUsize>(),
+    expected,
+    "explicit archive widths and the selector-free 32-bit default",
+  )
+  .map(drop)
 }
 
 #[test]
@@ -59,6 +58,6 @@ fn rkyv_base_uses_32_bit_archived_pointers() {
 fn rkyv_feature_exposes_local_archived_types() {
   use crate::Local;
 
-  let _: PhantomData<crate::rkyv::ArchivedLocal> = PhantomData::<::rkyv::Archived<Local>>;
-  let _: PhantomData<crate::rkyv::ArchivedDateTime<Local>> = PhantomData::<::rkyv::Archived<DateTime<Local>>>;
+  let _: PhantomData<archive::ArchivedLocal> = PhantomData::<Archived<Local>>;
+  let _: PhantomData<archive::ArchivedDateTime<Local>> = PhantomData::<Archived<DateTime<Local>>>;
 }

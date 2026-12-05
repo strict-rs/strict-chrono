@@ -1,429 +1,542 @@
 // This is a part of Chrono.
 // See README.md and LICENSE.txt for details.
 
-//! Various scanning routines for the parser.
+//! Scanners shared by the date and time parsers.
 
+use super::BAD_FORMAT;
 use super::INVALID;
 use super::OUT_OF_RANGE;
 use super::ParseResult;
 use super::TOO_SHORT;
+use crate::Month;
 use crate::Weekday;
 
-/// Tries to parse the non-negative number from `min` to `max` digits.
+/// Read between `min` and `max` ASCII digits, keeping the unconsumed suffix.
 ///
-/// The absence of digits at all is an unconditional error.
-/// More than `max` digits are consumed up to the first `max` digits.
-/// Any number that does not fit in `i64` is an error.
-#[inline]
-pub(super) fn number(s: &str, min: usize, max: usize) -> ParseResult<(&str, i64)> {
-  assert!(min <= max);
-
-  // We are only interested in ascii numbers, so we can work with the `str` as bytes. We stop on
-  // the first non-numeric byte, which may be another ascii character or beginning of multi-byte
-  // UTF-8 character.
-  let bytes = s.as_bytes();
-  if bytes.len() < min {
+/// A zero minimum permits an empty number. After the minimum, a non-digit ends the field and
+/// remains in the suffix. Reaching the maximum leaves any further digits for the next directive.
+/// Distinguish a short input from a non-digit in a required position, and report an overflow as
+/// soon as the prefix exceeds `i64`.
+pub(super) fn number(input: &str, min: usize, max: usize) -> ParseResult<(&str, i64)> {
+  if min > max {
+    return Err(BAD_FORMAT);
+  }
+  if input.len() < min {
     return Err(TOO_SHORT);
   }
 
-  let mut n = 0i64;
-  for (i, c) in bytes.iter().take(max).cloned().enumerate() {
-    // cloned() = copied()
-    if !c.is_ascii_digit() {
-      if i < min {
-        return Err(INVALID);
+  // Capture the remainder before examining a character. A non-digit may be a multi-byte UTF-8
+  // character and must be returned whole to the next scanner.
+  let mut chars = input.chars();
+  let mut total = 0_i64;
+  for index in 0..max {
+    let remaining = chars.as_str();
+    let Some(character) = chars.next() else { break };
+    let Some(digit) = character.to_digit(10) else {
+      return if index < min {
+        Err(INVALID)
       } else {
-        return Ok((&s[i..], n));
-      }
-    }
-
-    n = match n.checked_mul(10).and_then(|n| n.checked_add((c - b'0') as i64)) {
-      Some(n) => n,
-      None => return Err(OUT_OF_RANGE),
+        Ok((remaining, total))
+      };
     };
+    total = total
+      .checked_mul(10)
+      .and_then(|prefix| prefix.checked_add(i64::from(digit)))
+      .ok_or(OUT_OF_RANGE)?;
   }
-
-  Ok((&s[core::cmp::min(max, bytes.len())..], n))
+  Ok((chars.as_str(), total))
 }
 
-/// Tries to consume at least one digits as a fractional second.
-/// Returns the number of whole nanoseconds (0--999,999,999).
-pub(super) fn nanosecond(s: &str) -> ParseResult<(&str, u32)> {
-  // record the number of digits consumed for later scaling.
-  let origlen = s.len();
-  let (s, v) = number(s, 1, 9)?;
-  let v = u32::try_from(v).expect("999,999,999 should fit u32");
-  let consumed = origlen - s.len();
-
-  // scale the number accordingly.
+/// Scale decimal digits to nanoseconds using their consumed width, including leading zeros.
+///
+/// A fraction such as `001` represents one millisecond. The numeric value alone cannot
+/// distinguish it from `1`, which represents one tenth of a second.
+fn scaled_fraction(input: &str, min: usize, max: usize) -> ParseResult<(&str, u32)> {
+  /// Nanoseconds per unit at each supported decimal precision.
   const SCALE: [u32; 10] = [0, 100_000_000, 10_000_000, 1_000_000, 100_000, 10_000, 1_000, 100, 10, 1];
-  let v = v.checked_mul(SCALE[consumed]).ok_or(OUT_OF_RANGE)?;
-
-  // if there are more than 9 digits, skip next digits.
-  let s = s.trim_start_matches(|c: char| c.is_ascii_digit());
-
-  Ok((s, v))
+  let (remaining, fraction) = number(input, min, max)?;
+  let width = input.len().checked_sub(remaining.len()).ok_or(OUT_OF_RANGE)?;
+  let scale = SCALE.get(width).ok_or(OUT_OF_RANGE)?;
+  let nanos = u32::try_from(fraction)
+    .ok()
+    .and_then(|digits| digits.checked_mul(*scale))
+    .ok_or(OUT_OF_RANGE)?;
+  Ok((remaining, nanos))
 }
 
-/// Tries to consume a fixed number of digits as a fractional second.
-/// Returns the number of whole nanoseconds (0--999,999,999).
-pub(super) fn nanosecond_fixed(s: &str, digits: usize) -> ParseResult<(&str, i64)> {
-  // record the number of digits consumed for later scaling.
-  let (s, v) = number(s, digits, digits)?;
-
-  // scale the number accordingly.
-  static SCALE: [i64; 10] = [0, 100_000_000, 10_000_000, 1_000_000, 100_000, 10_000, 1_000, 100, 10, 1];
-  let v = v.checked_mul(SCALE[digits]).ok_or(OUT_OF_RANGE)?;
-
-  Ok((s, v))
+/// Consume a nonempty decimal fraction and return its whole nanoseconds.
+///
+/// Consume every consecutive digit so the following directive sees the true suffix. Use only
+/// the first nine digits and truncate without rounding, even when later digits are nonzero.
+pub(super) fn nanosecond(input: &str) -> ParseResult<(&str, u32)> {
+  let (remaining, nanos) = scaled_fraction(input, 1, 9)?;
+  Ok((remaining.trim_start_matches(|ch: char| ch.is_ascii_digit()), nanos))
 }
 
-/// Tries to parse the month index (0 through 11) with the first three ASCII letters.
-pub(super) fn short_month0(s: &str) -> ParseResult<(&str, u8)> {
-  if s.len() < 3 {
-    return Err(TOO_SHORT);
+/// Consume exactly the requested number of fractional digits and scale them to nanoseconds.
+///
+/// Unlike the variable-width scanner, this leaves any extra digits in the suffix for the next
+/// directive.
+pub(super) fn nanosecond_fixed(input: &str, digits: usize) -> ParseResult<(&str, i64)> {
+  let (remaining, nanos) = scaled_fraction(input, digits, digits)?;
+  Ok((remaining, i64::from(nanos)))
+}
+
+/// Read the three case-insensitive ASCII initials used by English calendar names.
+fn calendar_prefix(input: &str) -> ParseResult<(&str, [u8; 3])> {
+  let prefix = input.as_bytes().first_chunk::<3>().ok_or(TOO_SHORT)?;
+  let (_, remaining) = input.split_at_checked(3).ok_or(INVALID)?;
+  Ok((remaining, prefix.map(|byte| byte.to_ascii_lowercase())))
+}
+
+/// Prefer the full English calendar name when its entire suffix matches the abbreviation.
+///
+/// A partial suffix remains in the input after a successful abbreviation. This lets the
+/// enclosing format decide whether the remaining text is valid.
+fn calendar_suffix<'a>(remaining: &'a str, full_name: &str) -> &'a str {
+  let Some(suffix) = full_name.get(3..) else { return remaining };
+  match remaining.split_at_checked(suffix.len()) {
+    Some((candidate, tail)) if candidate.eq_ignore_ascii_case(suffix) => tail,
+    _ => remaining,
   }
-  let buf = s.as_bytes();
-  let month0 = match (buf[0] | 32, buf[1] | 32, buf[2] | 32) {
-    (b'j', b'a', b'n') => 0,
-    (b'f', b'e', b'b') => 1,
-    (b'm', b'a', b'r') => 2,
-    (b'a', b'p', b'r') => 3,
-    (b'm', b'a', b'y') => 4,
-    (b'j', b'u', b'n') => 5,
-    (b'j', b'u', b'l') => 6,
-    (b'a', b'u', b'g') => 7,
-    (b's', b'e', b'p') => 8,
-    (b'o', b'c', b't') => 9,
-    (b'n', b'o', b'v') => 10,
-    (b'd', b'e', b'c') => 11,
+}
+
+/// Read an English three-letter month abbreviation.
+pub(super) fn short_month(input: &str) -> ParseResult<(&str, Month)> {
+  let (remaining, initials) = calendar_prefix(input)?;
+  let month = match &initials {
+    b"jan" => Month::January,
+    b"feb" => Month::February,
+    b"mar" => Month::March,
+    b"apr" => Month::April,
+    b"may" => Month::May,
+    b"jun" => Month::June,
+    b"jul" => Month::July,
+    b"aug" => Month::August,
+    b"sep" => Month::September,
+    b"oct" => Month::October,
+    b"nov" => Month::November,
+    b"dec" => Month::December,
     _ => return Err(INVALID),
   };
-  Ok((&s[3..], month0))
+  Ok((remaining, month))
 }
 
-/// Tries to parse the weekday with the first three ASCII letters.
-pub(super) fn short_weekday(s: &str) -> ParseResult<(&str, Weekday)> {
-  if s.len() < 3 {
-    return Err(TOO_SHORT);
-  }
-  let buf = s.as_bytes();
-  let weekday = match (buf[0] | 32, buf[1] | 32, buf[2] | 32) {
-    (b'm', b'o', b'n') => Weekday::Mon,
-    (b't', b'u', b'e') => Weekday::Tue,
-    (b'w', b'e', b'd') => Weekday::Wed,
-    (b't', b'h', b'u') => Weekday::Thu,
-    (b'f', b'r', b'i') => Weekday::Fri,
-    (b's', b'a', b't') => Weekday::Sat,
-    (b's', b'u', b'n') => Weekday::Sun,
+/// Read an English weekday abbreviation.
+pub(super) fn short_weekday(input: &str) -> ParseResult<(&str, Weekday)> {
+  let (remaining, initials) = calendar_prefix(input)?;
+  let weekday = match &initials {
+    b"mon" => Weekday::Mon,
+    b"tue" => Weekday::Tue,
+    b"wed" => Weekday::Wed,
+    b"thu" => Weekday::Thu,
+    b"fri" => Weekday::Fri,
+    b"sat" => Weekday::Sat,
+    b"sun" => Weekday::Sun,
     _ => return Err(INVALID),
   };
-  Ok((&s[3..], weekday))
+  Ok((remaining, weekday))
 }
 
-/// Tries to parse the month index (0 through 11) with short or long month names.
-/// It prefers long month names to short month names when both are possible.
-pub(super) fn short_or_long_month0(s: &str) -> ParseResult<(&str, u8)> {
-  // lowercased month names, minus first three chars
-  static LONG_MONTH_SUFFIXES: [&[u8]; 12] = [
-    b"uary", b"ruary", b"ch", b"il", b"", b"e", b"y", b"ust", b"tember", b"ober", b"ember", b"ember",
-  ];
-
-  let (mut s, month0) = short_month0(s)?;
-
-  // tries to consume the suffix if possible
-  let suffix = LONG_MONTH_SUFFIXES[month0 as usize];
-  if s.len() >= suffix.len() && s.as_bytes()[..suffix.len()].eq_ignore_ascii_case(suffix) {
-    s = &s[suffix.len()..];
-  }
-
-  Ok((s, month0))
+/// Read a month, preferring its full English name when present.
+pub(super) fn short_or_long_month(input: &str) -> ParseResult<(&str, Month)> {
+  let (remaining, month) = short_month(input)?;
+  Ok((calendar_suffix(remaining, month.name()), month))
 }
 
-/// Tries to parse the weekday with short or long weekday names.
-/// It prefers long weekday names to short weekday names when both are possible.
-pub(super) fn short_or_long_weekday(s: &str) -> ParseResult<(&str, Weekday)> {
-  // lowercased weekday names, minus first three chars
-  static LONG_WEEKDAY_SUFFIXES: [&[u8]; 7] = [b"day", b"sday", b"nesday", b"rsday", b"day", b"urday", b"day"];
-
-  let (mut s, weekday) = short_weekday(s)?;
-
-  // tries to consume the suffix if possible
-  let suffix = LONG_WEEKDAY_SUFFIXES[weekday.num_days_from_monday() as usize];
-  if s.len() >= suffix.len() && s.as_bytes()[..suffix.len()].eq_ignore_ascii_case(suffix) {
-    s = &s[suffix.len()..];
-  }
-
-  Ok((s, weekday))
+/// Read a weekday, preferring its full English name when present.
+pub(super) fn short_or_long_weekday(input: &str) -> ParseResult<(&str, Weekday)> {
+  let (remaining, weekday) = short_weekday(input)?;
+  Ok((calendar_suffix(remaining, weekday.name()), weekday))
 }
 
-/// Tries to consume exactly one given character.
-pub(super) fn char(s: &str, c1: u8) -> ParseResult<&str> {
-  match s.as_bytes().first() {
-    Some(&c) if c == c1 => Ok(&s[1..]),
-    Some(_) => Err(INVALID),
-    None => Err(TOO_SHORT),
-  }
-}
-
-/// Tries to consume one or more whitespace.
-pub(super) fn space(s: &str) -> ParseResult<&str> {
-  let s_ = s.trim_start();
-  if s_.len() < s.len() {
-    Ok(s_)
-  } else if s.is_empty() {
+/// Consume exactly one expected character.
+pub(super) fn char(input: &str, expected: char) -> ParseResult<&str> {
+  if input.is_empty() {
     Err(TOO_SHORT)
   } else {
-    Err(INVALID)
+    input.strip_prefix(expected).ok_or(INVALID)
   }
 }
 
-/// Consumes any number (including zero) of colon or spaces.
-pub(crate) fn colon_or_space(s: &str) -> ParseResult<&str> {
-  Ok(s.trim_start_matches(|c: char| c == ':' || c.is_whitespace()))
-}
-
-/// Parse a timezone from `s` and return the offset in seconds.
-///
-/// The `consume_colon` function is used to parse a mandatory or optional `:`
-/// separator between hours offset and minutes offset.
-///
-/// The `allow_missing_minutes` flag allows the timezone minutes offset to be
-/// missing from `s`.
-///
-/// The `allow_tz_minus_sign` flag allows the timezone offset negative character
-/// to also be `−` MINUS SIGN (U+2212) in addition to the typical
-/// ASCII-compatible `-` HYPHEN-MINUS (U+2D).
-/// This is part of [RFC 3339 & ISO 8601].
-///
-/// [RFC 3339 & ISO 8601]: https://en.wikipedia.org/w/index.php?title=ISO_8601&oldid=1114309368#Time_offsets_from_UTC
-pub(crate) fn timezone_offset<F>(
-  mut s: &str,
-  mut consume_colon: F,
-  allow_zulu: bool,
-  allow_missing_minutes: bool,
-  allow_tz_minus_sign: bool,
-) -> ParseResult<(&str, i32)>
-where
-  F: FnMut(&str) -> ParseResult<&str>,
-{
-  if allow_zulu {
-    if let Some(&b'Z' | &b'z') = s.as_bytes().first() {
-      return Ok((&s[1..], 0));
-    }
-  }
-
-  const fn digits(s: &str) -> ParseResult<(u8, u8)> {
-    let b = s.as_bytes();
-    if b.len() < 2 { Err(TOO_SHORT) } else { Ok((b[0], b[1])) }
-  }
-  let negative = match s.chars().next() {
-    Some('+') => {
-      // PLUS SIGN (U+2B)
-      s = &s['+'.len_utf8()..];
-
-      false
-    }
-    Some('-') => {
-      // HYPHEN-MINUS (U+2D)
-      s = &s['-'.len_utf8()..];
-
-      true
-    }
-    Some('−') => {
-      // MINUS SIGN (U+2212)
-      if !allow_tz_minus_sign {
-        return Err(INVALID);
-      }
-      s = &s['−'.len_utf8()..];
-
-      true
-    }
-    Some(_) => return Err(INVALID),
-    None => return Err(TOO_SHORT),
-  };
-
-  // hours (00--99)
-  let hours = match digits(s)? {
-    (h1 @ b'0'..=b'9', h2 @ b'0'..=b'9') => i32::from((h1 - b'0') * 10 + (h2 - b'0')),
-    _ => return Err(INVALID),
-  };
-  s = &s[2..];
-
-  // colons (and possibly other separators)
-  s = consume_colon(s)?;
-
-  // minutes (00--59)
-  // if the next two items are digits then we have to add minutes
-  let minutes = if let Ok(ds) = digits(s) {
-    match ds {
-      (m1 @ b'0'..=b'5', m2 @ b'0'..=b'9') => i32::from((m1 - b'0') * 10 + (m2 - b'0')),
-      (b'6'..=b'9', b'0'..=b'9') => return Err(OUT_OF_RANGE),
-      _ => return Err(INVALID),
-    }
-  } else if allow_missing_minutes {
-    0
-  } else {
+/// Consume a nonempty run of whitespace.
+pub(super) fn space(input: &str) -> ParseResult<&str> {
+  if input.is_empty() {
     return Err(TOO_SHORT);
-  };
-  s = match s.len() {
-    len if len >= 2 => &s[2..],
-    0 => s,
-    _ => return Err(TOO_SHORT),
-  };
-
-  let seconds = hours * 3600 + minutes * 60;
-  Ok((s, if negative { -seconds } else { seconds }))
-}
-
-/// Same as `timezone_offset` but also allows for RFC 2822 legacy timezones.
-/// May return `None` which indicates an insufficient offset data (i.e. `-0000`).
-/// See [RFC 2822 Section 4.3].
-///
-/// [RFC 2822 Section 4.3]: https://tools.ietf.org/html/rfc2822#section-4.3
-pub(super) fn timezone_offset_2822(s: &str) -> ParseResult<(&str, i32)> {
-  // tries to parse legacy time zone names
-  let upto = s.as_bytes().iter().position(|&c| !c.is_ascii_alphabetic()).unwrap_or(s.len());
-  if upto > 0 {
-    let name = &s.as_bytes()[..upto];
-    let s = &s[upto..];
-    let offset_hours = |o| Ok((s, o * 3600));
-    // RFC 2822 requires support for some named North America timezones, a small subset of all
-    // named timezones.
-    if name.eq_ignore_ascii_case(b"gmt") || name.eq_ignore_ascii_case(b"ut") || name.eq_ignore_ascii_case(b"z") {
-      return offset_hours(0);
-    } else if name.eq_ignore_ascii_case(b"edt") {
-      return offset_hours(-4);
-    } else if name.eq_ignore_ascii_case(b"est") || name.eq_ignore_ascii_case(b"cdt") {
-      return offset_hours(-5);
-    } else if name.eq_ignore_ascii_case(b"cst") || name.eq_ignore_ascii_case(b"mdt") {
-      return offset_hours(-6);
-    } else if name.eq_ignore_ascii_case(b"mst") || name.eq_ignore_ascii_case(b"pdt") {
-      return offset_hours(-7);
-    } else if name.eq_ignore_ascii_case(b"pst") {
-      return offset_hours(-8);
-    } else if name.len() == 1 {
-      if let b'a'..=b'i' | b'k'..=b'y' | b'A'..=b'I' | b'K'..=b'Y' = name[0] {
-        // recommended by RFC 2822: consume but treat it as -0000
-        return Ok((s, 0));
-      }
-    }
+  }
+  let remaining = input.trim_start();
+  if remaining.len() == input.len() {
     Err(INVALID)
   } else {
-    timezone_offset(s, |s| Ok(s), false, false, false)
+    Ok(remaining)
   }
 }
 
-/// Tries to consume an RFC2822 comment including preceding ` `.
-///
-/// Returns the remaining string after the closing parenthesis.
-pub(super) fn comment_2822(s: &str) -> ParseResult<(&str, ())> {
-  use CommentState::*;
+/// The offset grammars accepted by the format and fixed-offset parsers.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum OffsetSyntax {
+  /// Signed hours and minutes with optional colons or whitespace.
+  Numeric,
+  /// Numeric offset or a case-insensitive Zulu designator.
+  WithZulu,
+  /// Zulu or a signed offset whose minutes may be omitted.
+  OptionalMinutes,
+  /// RFC 3339 requires a colon in a numeric offset.
+  Rfc3339,
+  /// RFC 2822 numeric offsets require four contiguous digits and an ASCII sign.
+  Rfc2822,
+}
 
-  let s = s.trim_start();
-
-  let mut state = Start;
-  for (i, c) in s.bytes().enumerate() {
-    state = match (state, c) {
-      (Start, b'(') => Next(1),
-      (Next(1), b')') => return Ok((&s[i + 1..], ())),
-      (Next(depth), b'\\') => Escape(depth),
-      (Next(depth), b'(') => Next(depth + 1),
-      (Next(depth), b')') => Next(depth - 1),
-      (Next(depth), _) | (Escape(depth), _) => Next(depth),
-      _ => return Err(INVALID),
+impl OffsetSyntax {
+  /// Read an offset in seconds east of UTC and retain the unconsumed suffix.
+  ///
+  /// The grammar controls which separators are accepted, whether `Z` is recognized, and whether
+  /// an offset ending immediately after the hours can omit minutes. This scanner checks the
+  /// minute field. A caller constructing a `FixedOffset` also checks the total range.
+  pub(super) fn scan(self, input: &str) -> ParseResult<(&str, i32)> {
+    if matches!(self, Self::WithZulu | Self::OptionalMinutes | Self::Rfc3339)
+      && let Some(remaining) = input.strip_prefix(['Z', 'z'])
+    {
+      return Ok((remaining, 0));
+    }
+    let mut chars = input.chars();
+    let seconds_per_minute = match chars.next() {
+      Some('+') => 60,
+      Some('-') => -60,
+      Some('\u{2212}') if !matches!(self, Self::Rfc2822) => -60,
+      Some(_) => return Err(INVALID),
+      None => return Err(TOO_SHORT),
     };
+    let (after_hours, hours) = number(chars.as_str(), 2, 2)?;
+    let minute_input = match self {
+      Self::Rfc3339 => char(after_hours, ':')?,
+      Self::Rfc2822 => after_hours,
+      Self::Numeric | Self::WithZulu | Self::OptionalMinutes => after_hours.trim_start_matches(|ch: char| ch == ':' || ch.is_whitespace()),
+    };
+    let (remaining, minutes) = if matches!(self, Self::OptionalMinutes) && minute_input.is_empty() {
+      (minute_input, 0)
+    } else {
+      number(minute_input, 2, 2)?
+    };
+    if minutes >= 60 {
+      return Err(OUT_OF_RANGE);
+    }
+    let seconds = hours
+      .checked_mul(60)
+      .and_then(|whole| whole.checked_add(minutes))
+      .and_then(|total| total.checked_mul(seconds_per_minute))
+      .and_then(|total| i32::try_from(total).ok())
+      .ok_or(OUT_OF_RANGE)?;
+    Ok((remaining, seconds))
   }
-
-  Err(TOO_SHORT)
 }
 
-enum CommentState {
-  Start,
-  Next(usize),
-  Escape(usize),
+/// Read a numeric or named RFC 2822 offset.
+///
+/// RFC 2822 treats the obsolete single-letter military designators other than `J` as an unknown
+/// local offset. The parser uses zero for these designators, while `UT`, `GMT`, and the named
+/// North American zones retain their defined offsets.
+#[allow(
+  clippy::single_call_fn,
+  reason = "isolates obsolete RFC 2822 named offsets and military designators from the numeric offset scanner"
+)]
+pub(super) fn timezone_offset_2822(input: &str) -> ParseResult<(&str, i32)> {
+  /// Historical zone names and their signed offsets in seconds.
+  const ZONES: [(&str, i32); 10] = [
+    ("UT", 0),
+    ("GMT", 0),
+    ("EDT", -14_400),
+    ("EST", -18_000),
+    ("CDT", -18_000),
+    ("CST", -21_600),
+    ("MDT", -21_600),
+    ("MST", -25_200),
+    ("PDT", -25_200),
+    ("PST", -28_800),
+  ];
+  let length = input.bytes().take_while(u8::is_ascii_alphabetic).count();
+  if length == 0 {
+    return OffsetSyntax::Rfc2822.scan(input);
+  }
+  let (name, remaining) = input.split_at_checked(length).ok_or(INVALID)?;
+  if name.len() == 1 && !name.eq_ignore_ascii_case("J") {
+    return Ok((remaining, 0));
+  }
+  let (_, seconds) = ZONES
+    .into_iter()
+    .find(|&(zone, _)| name.eq_ignore_ascii_case(zone))
+    .ok_or(INVALID)?;
+  Ok((remaining, seconds))
+}
+
+/// Consume an RFC 2822 comment and any preceding whitespace.
+#[allow(
+  clippy::single_call_fn,
+  reason = "keeps nested parentheses and quoted-pair handling out of RFC 2822 field accumulation"
+)]
+pub(super) fn comment_2822(input: &str) -> ParseResult<&str> {
+  let trimmed = input.trim_start();
+  let inner = char(trimmed, '(')?;
+  let mut chars = inner.chars();
+  let mut depth = 1_usize;
+  while let Some(character) = chars.next() {
+    match character {
+      // A quoted pair consumes the next character regardless of its meaning.
+      '\\' if chars.next().is_none() => return Err(TOO_SHORT),
+      '(' => depth = depth.checked_add(1).ok_or(OUT_OF_RANGE)?,
+      ')' if depth == 1 => return Ok(chars.as_str()),
+      ')' => depth = depth.checked_sub(1).ok_or(INVALID)?,
+      _ => {}
+    }
+  }
+  Err(TOO_SHORT)
 }
 
 #[cfg(test)]
 mod tests {
+  use strict_test_support::PredicateFailure;
+  use strict_test_support::ensure_that;
+
+  use super::OffsetSyntax;
   use super::comment_2822;
   use super::nanosecond;
   use super::nanosecond_fixed;
-  use super::short_or_long_month0;
+  use super::number;
+  use super::short_or_long_month;
   use super::short_or_long_weekday;
   use super::timezone_offset_2822;
+  use crate::Month;
   use crate::Weekday;
+  use crate::format::BAD_FORMAT;
   use crate::format::INVALID;
+  use crate::format::OUT_OF_RANGE;
+  use crate::format::ParseError;
+  use crate::format::ParseResult;
   use crate::format::TOO_SHORT;
 
+  /// Inputs, their expected results, and the complete scanner observations.
+  type Observations<Input, Output> = Vec<(Input, ParseResult<Output>, ParseResult<Output>)>;
+  /// Native failure of a scanner table.
+  type Failure<Input, Output> = PredicateFailure<Observations<Input, Output>>;
+  /// Unconsumed input and the decoded field.
+  type Field<Output> = (&'static str, Output);
+  /// Complete observations from a checked scanner table.
+  type Checked<Input, Output> = Result<Observations<Input, Output>, Failure<Input, Output>>;
+  /// Terminal test of a scanner that returns a field and its unconsumed input.
+  type FieldTest<Input, Output> = Result<(), Failure<Input, Field<Output>>>;
+
+  /// Compare every scanner result, including its precise parse error and remainder.
+  fn check<Input: Copy, Output: PartialEq>(
+    cases: impl IntoIterator<Item = (Input, ParseResult<Output>)>,
+    scan: impl Fn(Input) -> ParseResult<Output>,
+  ) -> Checked<Input, Output> {
+    let readings = cases
+      .into_iter()
+      .map(|(input, expected)| (input, expected, scan(input)))
+      .collect();
+    ensure_that(
+      readings,
+      "scanner result, error kind and remaining input",
+      |rows: &Observations<Input, Output>| rows.iter().all(|sample| sample.1 == sample.2),
+    )
+  }
+
   #[test]
-  fn test_rfc2822_comments() {
-    let testdata = [
-      ("", Err(TOO_SHORT)),
-      (" ", Err(TOO_SHORT)),
-      ("x", Err(INVALID)),
-      ("(", Err(TOO_SHORT)),
-      ("()", Ok("")),
-      (" \r\n\t()", Ok("")),
-      ("() ", Ok(" ")),
-      ("()z", Ok("z")),
-      ("(x)", Ok("")),
-      ("(())", Ok("")),
-      ("((()))", Ok("")),
-      ("(x(x(x)x)x)", Ok("")),
-      ("( x ( x ( x ) x ) x )", Ok("")),
-      (r"(\)", Err(TOO_SHORT)),
-      (r"(\()", Ok("")),
-      (r"(\))", Ok("")),
-      (r"(\\)", Ok("")),
-      ("(()())", Ok("")),
-      ("( x ( x ) x ( x ) x )", Ok("")),
+  fn test_rfc2822_comments() -> Result<(), Failure<&'static str, &'static str>> {
+    check(
+      [
+        ("", Err(TOO_SHORT)),
+        (" ", Err(TOO_SHORT)),
+        ("x", Err(INVALID)),
+        ("(", Err(TOO_SHORT)),
+        ("()", Ok("")),
+        (" \r\n\t()", Ok("")),
+        ("() ", Ok(" ")),
+        ("()z", Ok("z")),
+        ("(x)", Ok("")),
+        ("(())", Ok("")),
+        ("((()))", Ok("")),
+        ("(x(x(x)x)x)", Ok("")),
+        ("( x ( x ( x ) x ) x )", Ok("")),
+        (r"(\)", Err(TOO_SHORT)),
+        (r"(\()", Ok("")),
+        (r"(\))", Ok("")),
+        (r"(\\)", Ok("")),
+        ("(()())", Ok("")),
+        ("( x ( x ) x ( x ) x )", Ok("")),
+        ("(\\\u{e9})tail", Ok("tail")),
+        ("(\\", Err(TOO_SHORT)),
+      ],
+      comment_2822,
+    )
+    .map(drop)
+  }
+
+  #[test]
+  fn test_timezone_offset_2822() -> FieldTest<&'static str, i32> {
+    check(
+      [
+        ("cSt", Ok(("", -21_600))),
+        ("pSt", Ok(("", -28_800))),
+        ("mSt", Ok(("", -25_200))),
+        ("-1551", Ok(("", -57_060))),
+        ("Gp", Err(INVALID)),
+        ("Z!", Ok(("!", 0))),
+        ("J", Err(INVALID)),
+        ("a", Ok(("", 0))),
+        ("Y", Ok(("", 0))),
+        ("UT", Ok(("", 0))),
+        ("GmT ", Ok((" ", 0))),
+        ("EDT", Ok(("", -14_400))),
+        ("eSt", Ok(("", -18_000))),
+        ("CDT", Ok(("", -18_000))),
+        ("MDT", Ok(("", -21_600))),
+        ("pDt", Ok(("", -25_200))),
+        ("\u{2212}0100", Err(INVALID)),
+        ("+0060", Err(OUT_OF_RANGE)),
+      ],
+      timezone_offset_2822,
+    )
+    .map(drop)
+  }
+
+  /// Calendar-name source, retained suffix, and independently expected calendar value.
+  type NameCase<Calendar> = (&'static str, &'static str, Calendar);
+
+  /// Scanner input and the expected field or error after consuming the name.
+  type NameReading<Calendar> = (&'static str, ParseResult<Field<Calendar>>);
+
+  /// Successful name cases preserve the entire unconsumed suffix. Rejected cases retain the
+  /// exact distinction between truncated and invalid prefixes.
+  fn name_cases<Calendar>(
+    complete: impl IntoIterator<Item = (&'static str, Calendar)>,
+    prefixes: impl IntoIterator<Item = NameCase<Calendar>>,
+    rejected: impl IntoIterator<Item = (&'static str, ParseError)>,
+  ) -> impl Iterator<Item = NameReading<Calendar>> {
+    complete
+      .into_iter()
+      .map(|(input, calendar)| (input, Ok(("", calendar))))
+      .chain(
+        prefixes
+          .into_iter()
+          .map(|(input, rest, calendar)| (input, Ok((rest, calendar)))),
+      )
+      .chain(rejected.into_iter().map(|(input, failure)| (input, Err(failure))))
+  }
+
+  #[test]
+  fn test_short_or_long_month() -> FieldTest<&'static str, Month> {
+    let abbreviations = [
+      ("JUn", Month::June),
+      ("mAy", Month::May),
+      ("AuG", Month::August),
+      ("JUl", Month::July),
+      ("mAr", Month::March),
+      ("Jan", Month::January),
     ];
-
-    for (test_in, expected) in testdata.iter() {
-      let actual = comment_2822(test_in).map(|(s, _)| s);
-      assert_eq!(
-        *expected, actual,
-        "{test_in:?} expected to produce {expected:?}, but produced {actual:?}."
-      );
-    }
+    let full_names = [
+      ("September", Month::September),
+      ("November", Month::November),
+      ("December", Month::December),
+    ];
+    let names = name_cases(
+      abbreviations.into_iter().chain(full_names),
+      [
+        ("Apr\u{e2}", "\u{e2}", Month::April),
+        ("FeBRUary!", "!", Month::February),
+        ("Octob", "ob", Month::October),
+      ],
+      [("Ju", TOO_SHORT), ("Jx\u{e9}", INVALID), ("Bad", INVALID)],
+    );
+    check(names, short_or_long_month).map(drop)
   }
 
   #[test]
-  fn test_timezone_offset_2822() {
-    assert_eq!(timezone_offset_2822("cSt").unwrap(), ("", -21600));
-    assert_eq!(timezone_offset_2822("pSt").unwrap(), ("", -28800));
-    assert_eq!(timezone_offset_2822("mSt").unwrap(), ("", -25200));
-    assert_eq!(timezone_offset_2822("-1551").unwrap(), ("", -57060));
-    assert_eq!(timezone_offset_2822("Gp"), Err(INVALID));
+  fn test_short_or_long_weekday() -> FieldTest<&'static str, Weekday> {
+    let names = name_cases(
+      [
+        ("thu", Weekday::Thu),
+        ("MONday", Weekday::Mon),
+        ("Tuesday", Weekday::Tue),
+        ("Wednesday", Weekday::Wed),
+        ("Friday", Weekday::Fri),
+      ],
+      [
+        ("sAtu", "u", Weekday::Sat),
+        ("Sunday!", "!", Weekday::Sun),
+        ("Wedn\u{e9}", "n\u{e9}", Weekday::Wed),
+      ],
+      [("Wx", TOO_SHORT), ("Bad", INVALID)],
+    );
+    check(names, short_or_long_weekday).map(drop)
   }
 
   #[test]
-  fn test_short_or_long_month0() {
-    assert_eq!(short_or_long_month0("JUn").unwrap(), ("", 5));
-    assert_eq!(short_or_long_month0("mAy").unwrap(), ("", 4));
-    assert_eq!(short_or_long_month0("AuG").unwrap(), ("", 7));
-    assert_eq!(short_or_long_month0("Aprâ").unwrap(), ("â", 3));
-    assert_eq!(short_or_long_month0("JUl").unwrap(), ("", 6));
-    assert_eq!(short_or_long_month0("mAr").unwrap(), ("", 2));
-    assert_eq!(short_or_long_month0("Jan").unwrap(), ("", 0));
+  fn test_nanosecond_fixed() -> FieldTest<(&'static str, usize), i64> {
+    check(
+      [
+        (("", 0), Ok(("", 0))),
+        (("", 1), Err(TOO_SHORT)),
+        (("1234", 3), Ok(("4", 123_000_000))),
+        (("000010", 6), Ok(("", 10_000))),
+        (("1234567890", 10), Err(OUT_OF_RANGE)),
+      ],
+      |(input, digits)| nanosecond_fixed(input, digits),
+    )
+    .map(drop)
   }
 
   #[test]
-  fn test_short_or_long_weekday() {
-    assert_eq!(short_or_long_weekday("sAtu").unwrap(), ("u", Weekday::Sat));
-    assert_eq!(short_or_long_weekday("thu").unwrap(), ("", Weekday::Thu));
+  fn test_nanosecond() -> FieldTest<&'static str, u32> {
+    check(
+      [
+        ("2\u{d9}", Ok(("\u{d9}", 200_000_000))),
+        ("8", Ok(("", 800_000_000))),
+        ("123456789012tail", Ok(("tail", 123_456_789))),
+        ("", Err(TOO_SHORT)),
+        ("x", Err(INVALID)),
+      ],
+      nanosecond,
+    )
+    .map(drop)
   }
 
   #[test]
-  fn test_nanosecond_fixed() {
-    assert_eq!(nanosecond_fixed("", 0usize).unwrap(), ("", 0));
-    assert!(nanosecond_fixed("", 1usize).is_err());
+  fn number_preserves_width_remainder_and_overflow_order() -> FieldTest<(&'static str, usize, usize), i64> {
+    check(
+      [
+        (("123x", 1, 2), Ok(("3x", 12))),
+        (("1\u{e9}", 1, 4), Ok(("\u{e9}", 1))),
+        (("x", 0, 1), Ok(("x", 0))),
+        (("1", 2, 3), Err(TOO_SHORT)),
+        (("1x", 2, 3), Err(INVALID)),
+        (("7", 2, 1), Err(BAD_FORMAT)),
+        (("9223372036854775807", 1, 19), Ok(("", i64::MAX))),
+        (("9223372036854775808x", 20, 20), Err(OUT_OF_RANGE)),
+      ],
+      |(input, min, max)| number(input, min, max),
+    )
+    .map(drop)
   }
 
   #[test]
-  fn test_nanosecond() {
-    assert_eq!(nanosecond("2Ù").unwrap(), ("Ù", 200000000));
-    assert_eq!(nanosecond("8").unwrap(), ("", 800000000));
+  fn offset_syntax_preserves_each_grammar() -> FieldTest<(OffsetSyntax, &'static str), i32> {
+    check(
+      [
+        ((OffsetSyntax::Numeric, "-01: 30x"), Ok(("x", -5400))),
+        ((OffsetSyntax::Numeric, "Z"), Err(INVALID)),
+        ((OffsetSyntax::WithZulu, "zrest"), Ok(("rest", 0))),
+        ((OffsetSyntax::WithZulu, "+01"), Err(TOO_SHORT)),
+        ((OffsetSyntax::OptionalMinutes, "+01"), Ok(("", 3600))),
+        ((OffsetSyntax::OptionalMinutes, "+011"), Err(TOO_SHORT)),
+        ((OffsetSyntax::Rfc3339, "\u{2212}01:15"), Ok(("", -4500))),
+        ((OffsetSyntax::Rfc3339, "+0100"), Err(INVALID)),
+        ((OffsetSyntax::Rfc3339, "+01:60"), Err(OUT_OF_RANGE)),
+        ((OffsetSyntax::Numeric, "+\u{e9}00"), Err(INVALID)),
+        ((OffsetSyntax::Numeric, ""), Err(TOO_SHORT)),
+      ],
+      |(syntax, input)| syntax.scan(input),
+    )
+    .map(drop)
   }
 }

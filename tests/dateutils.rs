@@ -1,169 +1,202 @@
+//! Compare local calendar conversions and formatting against the platform date command.
 #![cfg(all(unix, feature = "clock", feature = "std"))]
 
-use std::path;
-use std::process;
-use std::thread;
-
-use chrono::Datelike;
-#[cfg(target_os = "linux")]
-use chrono::Days;
-use chrono::Local;
-use chrono::NaiveDate;
-use chrono::NaiveDateTime;
-use chrono::NaiveTime;
-use chrono::TimeZone;
-use chrono::Timelike;
-
-fn verify_against_date_command_local(path: &'static str, dt: NaiveDateTime) {
-  let output = process::Command::new(path)
-    .arg("-d")
-    .arg(format!("{}-{:02}-{:02} {:02}:05:01", dt.year(), dt.month(), dt.day(), dt.hour()))
-    .arg("+%Y-%m-%d %H:%M:%S %:z")
-    .output()
-    .unwrap();
-
-  let date_command_str = String::from_utf8(output.stdout).unwrap();
-
-  // The below would be preferred. At this stage neither earliest() or latest()
-  // seems to be consistent with the output of the `date` command, so we simply
-  // compare both.
-  // let local = Local
-  //     .with_ymd_and_hms(year, month, day, hour, 5, 1)
-  //     // looks like the "date" command always returns a given time when it is ambiguous
-  //     .earliest();
-
-  // if let Some(local) = local {
-  //     assert_eq!(format!("{}\n", local), date_command_str);
-  // } else {
-  //     // we are in a "Spring forward gap" due to DST, and so date also returns ""
-  //     assert_eq!("", date_command_str);
-  // }
-
-  // This is used while a decision is made whether the `date` output needs to
-  // be exactly matched, or whether MappedLocalTime::Ambiguous should be handled
-  // differently
-
-  let date = NaiveDate::from_ymd_opt(dt.year(), dt.month(), dt.day()).unwrap();
-  match Local.from_local_datetime(&date.and_hms_opt(dt.hour(), 5, 1).unwrap()) {
-    chrono::MappedLocalTime::Ambiguous(a, b) => {
-      assert!(format!("{a}\n") == date_command_str || format!("{b}\n") == date_command_str)
-    }
-    chrono::MappedLocalTime::Single(a) => {
-      assert_eq!(format!("{a}\n"), date_command_str);
-    }
-    chrono::MappedLocalTime::None => {
-      assert_eq!("", date_command_str);
-    }
-  }
-}
-
-/// path to Unix `date` command. Should work on most Linux and Unixes. Not the
-/// path for MacOS (/bin/date) which uses a different version of `date` with
-/// different arguments (so it won't run which is okay).
-/// for testing only
-#[allow(dead_code)]
-#[cfg(not(target_os = "aix"))]
-const DATE_PATH: &str = "/usr/bin/date";
-#[allow(dead_code)]
-#[cfg(target_os = "aix")]
-const DATE_PATH: &str = "/opt/freeware/bin/date";
-
 #[cfg(test)]
-/// test helper to sanity check the date command behaves as expected
-/// asserts the command succeeded
-fn assert_run_date_version() {
-  // note environment variable `LANG`
-  match std::env::var_os("LANG") {
-    Some(lang) => eprintln!("LANG: {lang:?}"),
-    None => eprintln!("LANG not set"),
+mod tests {
+  use std::io;
+  use std::path::Path;
+  use std::process::Command;
+  use std::process::Output;
+  use std::thread;
+
+  use chrono::DateTime;
+  use chrono::Datelike as _;
+  #[cfg(target_os = "linux")]
+  use chrono::Days;
+  use chrono::Local;
+  use chrono::MappedLocalTime;
+  use chrono::NaiveDate;
+  use chrono::NaiveDateTime;
+  use chrono::TimeDelta;
+  use chrono::TimeZone as _;
+  use chrono::Timelike as _;
+  use strict_test_support::PredicateFailure;
+  use strict_test_support::ensure_that;
+
+  /// GNU date lives outside the system utilities directory on AIX.
+  #[cfg(target_os = "aix")]
+  const DATE_PATH: &str = "/opt/freeware/bin/date";
+  /// The oracle requires GNU `date` and its `-d` and `--version` options. Systems that only
+  /// provide a different command, such as macOS's `/bin/date`, can skip this comparison.
+  #[cfg(not(target_os = "aix"))]
+  const DATE_PATH: &str = "/usr/bin/date";
+
+  /// Offset and calendar spelling returned by GNU date for a local datetime.
+  const LOCAL_DISPLAY: &str = "%Y-%m-%d %H:%M:%S %:z";
+  /// The numerical directives shared by GNU date and Chrono in the C locale.
+  ///
+  /// Weekday and month names and locale-specific composites (`%a`, `%A`, `%b`, `%B`, `%h`,
+  /// `%c`, `%p`, `%r`, and `%x`) depend on the locale definitions. `%D` requests the fixed
+  /// month/day/two-digit-year form instead of the locale's date. `%:z` compares the numeric
+  /// offset because `%Z` can yield a timezone abbreviation in GNU date.
+  #[cfg(target_os = "linux")]
+  const FORMAT_FIELDS: &str = "d%d D%D F%F H%H I%I j%j k%k l%l m%m M%M q%q S%S T%T u%u U%U w%w W%W X%X y%y Y%Y z%:z";
+
+  /// One input and the independent results from Chrono and the executable.
+  #[derive(Debug)]
+  struct DateReading {
+    /// Local calendar fields supplied to both implementations.
+    wall:    NaiveDateTime,
+    /// Every candidate produced by the operating system timezone.
+    mapping: MappedLocalTime<DateTime<Local>>,
+    /// Process status, raw output streams, or the launch/read failure.
+    output:  io::Result<Output>,
   }
-  let out = process::Command::new(DATE_PATH).arg("--version").output().unwrap();
-  let stdout = String::from_utf8(out.stdout).unwrap();
-  let stderr = String::from_utf8(out.stderr).unwrap();
-  // note the `date` binary version
-  eprintln!("command: {DATE_PATH:?} --version\nstdout: {stdout:?}\nstderr: {stderr:?}");
-  assert!(out.status.success(), "command failed: {DATE_PATH:?} --version");
-}
 
-#[test]
-fn try_verify_against_date_command() {
-  if !path::Path::new(DATE_PATH).exists() {
-    eprintln!("date command {DATE_PATH:?} not found, skipping");
-    return;
-  }
-  assert_run_date_version();
-
-  eprintln!("Run command {DATE_PATH:?} for every hour from 1975 to 2077, skipping some years...",);
-
-  let mut children = vec![];
-  for year in [1975, 1976, 1977, 2020, 2021, 2022, 2073, 2074, 2075, 2076, 2077].iter() {
-    children.push(thread::spawn(|| {
-      let mut date = NaiveDate::from_ymd_opt(*year, 1, 1).unwrap().and_time(NaiveTime::MIN);
-      let end = NaiveDate::from_ymd_opt(*year + 1, 1, 1).unwrap().and_time(NaiveTime::MIN);
-      while date <= end {
-        verify_against_date_command_local(DATE_PATH, date);
-        date += chrono::TimeDelta::try_hours(1).unwrap();
+  impl DateReading {
+    /// Pass numerical fields independently of the formatter under test.
+    fn observe(wall: NaiveDateTime, specification: &str) -> Self {
+      let argument = format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+        wall.year(),
+        wall.month(),
+        wall.day(),
+        wall.hour(),
+        wall.minute(),
+        wall.second()
+      );
+      let output = Command::new(DATE_PATH)
+        .env("LANG", "C")
+        .env("LC_ALL", "C")
+        .arg("-d")
+        .arg(argument)
+        .arg(format!("+{specification}"))
+        .output();
+      Self {
+        wall,
+        mapping: Local.resolve_local_datetime(wall),
+        output,
       }
-    }));
+    }
+
+    /// The oracle accepts either candidate during a fall-back fold, since GNU date's choice
+    /// need not match Chrono's earlier or later candidate on every transition. During a
+    /// spring-forward gap no instant represents the wall time and GNU date emits no stdout.
+    fn agrees(&self, render: impl Fn(&DateTime<Local>) -> String) -> bool {
+      let Ok(ref output) = self.output else { return false };
+      let matches = |instant: &DateTime<Local>| {
+        output.status.success() && instant.naive_local() == Some(self.wall) && render(instant).as_bytes() == output.stdout
+      };
+      match self.mapping {
+        MappedLocalTime::Single(ref instant) => matches(instant),
+        MappedLocalTime::Ambiguous(ref first, ref last) => matches(first) || matches(last),
+        MappedLocalTime::None => !output.status.success() && output.stdout.is_empty(),
+      }
+    }
   }
-  for child in children {
-    // Wait for the thread to finish. Returns a result.
-    let _ = child.join();
+
+  /// Opening the oracle or validating the installed command can fail before sampling begins.
+  #[derive(Debug, thiserror::Error)]
+  enum OracleError {
+    /// Filesystem or process failure.
+    #[error(transparent)]
+    Io(#[from] io::Error),
+    /// The executable did not identify itself successfully.
+    #[error(transparent)]
+    Version(#[from] PredicateFailure<Output>),
   }
-}
 
-#[cfg(target_os = "linux")]
-fn verify_against_date_command_format_local(path: &'static str, dt: NaiveDateTime) {
-  let required_format = "d%d D%D F%F H%H I%I j%j k%k l%l m%m M%M q%q S%S T%T u%u U%U w%w W%W X%X y%y Y%Y z%:z";
-  // a%a - depends from localization
-  // A%A - depends from localization
-  // b%b - depends from localization
-  // B%B - depends from localization
-  // h%h - depends from localization
-  // c%c - depends from localization
-  // p%p - depends from localization
-  // r%r - depends from localization
-  // x%x - fails, date is dd/mm/yyyy, chrono is dd/mm/yy, same as %D
-  // Z%Z - too many ways to represent it, will most likely fail
+  /// An absent executable skips the suite. A completed run retains the version response and its
+  /// samples.
+  type OracleRun<Samples> = Result<Option<(Output, Samples)>, OracleError>;
 
-  let output = process::Command::new(path)
-    .env("LANG", "c")
-    .env("LC_ALL", "c")
-    .arg("-d")
-    .arg(format!(
-      "{}-{:02}-{:02} {:02}:{:02}:{:02}",
-      dt.year(),
-      dt.month(),
-      dt.day(),
-      dt.hour(),
-      dt.minute(),
-      dt.second()
-    ))
-    .arg(format!("+{required_format}"))
-    .output()
-    .unwrap();
+  /// A failed oracle check retains the version response and every result it could observe.
+  type OracleFailure<Samples> = PredicateFailure<OracleRun<Samples>>;
 
-  let date_command_str = String::from_utf8(output.stdout).unwrap();
-  let date = NaiveDate::from_ymd_opt(dt.year(), dt.month(), dt.day()).unwrap();
-  let ldt = Local
-    .from_local_datetime(&date.and_hms_opt(dt.hour(), dt.minute(), dt.second()).unwrap())
-    .unwrap();
-  let formatted_date = format!("{}\n", ldt.format(required_format));
-  assert_eq!(date_command_str, formatted_date);
-}
+  /// Terminal result of comparing one batch with GNU date.
+  type OracleTest<Samples> = Result<(), OracleFailure<Samples>>;
 
-#[test]
-#[cfg(target_os = "linux")]
-fn try_verify_against_date_command_format() {
-  if !path::Path::new(DATE_PATH).exists() {
-    eprintln!("date command {DATE_PATH:?} not found, skipping");
-    return;
+  /// Execute both suites under the same availability and exit-status contract.
+  fn compare_with_date<Samples>(
+    run: impl FnOnce() -> Samples,
+    check: impl FnOnce(&Samples) -> bool,
+  ) -> Result<OracleRun<Samples>, OracleFailure<Samples>> {
+    let observations = (|| {
+      if !Path::new(DATE_PATH).try_exists()? {
+        return Ok(None);
+      }
+      let version = ensure_that(
+        Command::new(DATE_PATH).arg("--version").output()?,
+        "date --version succeeds",
+        |output| output.status.success(),
+      )?;
+      Ok(Some((version, run())))
+    })();
+    ensure_that(
+      observations,
+      "the available date command agrees with the requested Chrono readings",
+      |observed| {
+        observed
+          .as_ref()
+          .is_ok_and(|available| available.as_ref().is_none_or(|completed| check(&completed.1)))
+      },
+    )
   }
-  assert_run_date_version();
 
-  let mut date = NaiveDate::from_ymd_opt(1970, 1, 1).unwrap().and_hms_opt(12, 11, 13).unwrap();
-  while date.year() < 2008 {
-    verify_against_date_command_format_local(DATE_PATH, date);
-    date = date + Days::new(55);
+  /// Sample each hour through the following January 1, including the last reading.
+  #[allow(
+    clippy::single_call_fn,
+    reason = "keeps the inclusive hourly sampling and calendar bounds separate from thread launch and join"
+  )]
+  fn sample_year(year: i32) -> Option<Vec<DateReading>> {
+    let january = |january_year| NaiveDate::from_ymd_opt(january_year, 1, 1)?.and_hms_opt(0, 5, 1);
+    let mut wall = january(year)?;
+    let last = january(year.checked_add(1)?)?;
+    let step = TimeDelta::try_hours(1)?;
+    let mut samples = Vec::new();
+    while wall <= last {
+      samples.push(DateReading::observe(wall, LOCAL_DISPLAY));
+      wall = wall.checked_add_signed(step)?;
+    }
+    Some(samples)
+  }
+
+  /// Launch and join outcomes retain both OS errors and the complete output of each year.
+  type SampledYear = io::Result<thread::Result<Option<Vec<DateReading>>>>;
+
+  #[test]
+  fn try_verify_against_date_command() -> OracleTest<Vec<SampledYear>> {
+    let years = [1975, 1976, 1977, 2020, 2021, 2022, 2073, 2074, 2075, 2076, 2077];
+    compare_with_date(|| {
+      let workers = years.map(|year| thread::Builder::new().name(year.to_string()).spawn(move || sample_year(year)));
+      workers.into_iter().map(|launch| launch.map(thread::JoinHandle::join)).collect()
+    }, |results: &Vec<SampledYear>| results.iter().all(|worker| {
+      matches!(*worker, Ok(Ok(Some(ref samples))) if !samples.is_empty() && samples.iter().all(|sample| sample.agrees(|instant| format!("{instant}\n"))))
+    })).map(drop)
+  }
+
+  #[cfg(target_os = "linux")]
+  #[test]
+  fn try_verify_against_date_command_format() -> OracleTest<Option<Vec<DateReading>>> {
+    compare_with_date(
+      || {
+        let mut wall = NaiveDate::from_ymd_opt(1970, 1, 1)?.and_hms_opt(12, 11, 13)?;
+        let mut samples = Vec::new();
+        while wall.year() < 2008 {
+          samples.push(DateReading::observe(wall, FORMAT_FIELDS));
+          wall = wall.checked_add_days(Days::new(55))?;
+        }
+        Some(samples)
+      },
+      |readings| {
+        readings.as_ref().is_some_and(|samples| {
+          !samples.is_empty()
+            && samples
+              .iter()
+              .all(|sample| sample.agrees(|instant| format!("{}\n", instant.format_with_pattern(FORMAT_FIELDS))))
+        })
+      },
+    )
+    .map(drop)
   }
 }

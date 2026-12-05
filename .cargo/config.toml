@@ -21,6 +21,12 @@ xbuild  = ["build",  "--workspace", "--all-targets", "--all-features", "--releas
 # Shared compiler flags for every workspace compilation.
 rustflags = ["--cfg=tokio_unstable"]
 
+[target.wasm32-unknown-unknown]
+runner = "wasm-bindgen-test-runner"
+
+[env]
+WASM_BINDGEN_USE_BUN = "1"
+
 [term]
 verbose = false
 color   = "auto"

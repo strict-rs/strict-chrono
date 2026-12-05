@@ -1,8 +1,8 @@
 [package]
 name = "benches"
-version = "0.1.0"
+version = "0.5.0"
 edition = "2024"
-rust-version = "1.97"
+rust-version = "1.100"
 publish = false
 
 # Even as a `dev-dependency` Criterion and its dependencies can affect the MSRV of chrono.
@@ -26,3 +26,5 @@ harness = false
 [dev-dependencies]
 criterion = "0.8.2"
 serde_json = "1"
+
+[workspace]

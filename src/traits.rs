@@ -1,5 +1,4 @@
 use crate::IsoWeek;
-use crate::Month;
 use crate::Weekday;
 
 /// The common set of methods for date component.
@@ -40,9 +39,9 @@ pub trait Datelike: Sized {
   fn year_ce(&self) -> (bool, u32) {
     let year = self.year();
     if year < 1 {
-      (false, (1 - year) as u32)
+      (false, year.unsigned_abs().saturating_add(1))
     } else {
-      (true, year as u32)
+      (true, year.cast_unsigned())
     }
   }
 
@@ -51,7 +50,7 @@ pub trait Datelike: Sized {
   /// The return value ranges from 1 to 4.
   #[inline]
   fn quarter(&self) -> u32 {
-    (self.month() - 1).div_euclid(3) + 1
+    self.month0().div_euclid(3).saturating_add(1)
   }
 
   /// Returns the month number starting from 1.
@@ -111,21 +110,22 @@ pub trait Datelike: Sized {
   /// # Examples
   ///
   /// ```
+  /// # fn main() -> impl std::process::Termination {
   /// use chrono::Datelike;
   /// use chrono::NaiveDate;
   ///
-  /// assert_eq!(
-  ///   NaiveDate::from_ymd_opt(2020, 5, 13).unwrap().with_year(2023).unwrap(),
-  ///   NaiveDate::from_ymd_opt(2023, 5, 13).unwrap()
-  /// );
-  /// // Resulting date 2023-02-29 does not exist:
-  /// assert!(NaiveDate::from_ymd_opt(2020, 2, 29).unwrap().with_year(2023).is_none());
-  ///
-  /// // Don't use `with_year` if you want the ordinal date to stay the same:
-  /// assert_ne!(
-  ///   NaiveDate::from_yo_opt(2020, 100).unwrap().with_year(2023).unwrap(),
-  ///   NaiveDate::from_yo_opt(2023, 100).unwrap() // result is 2023-101
-  /// );
+  /// let regular = NaiveDate::from_ymd_opt(2020, 5, 13).and_then(|date| date.with_year(2023));
+  /// let leap_day = NaiveDate::from_ymd_opt(2020, 2, 29).map(|date| date.with_year(2023));
+  /// let moved_ordinal = NaiveDate::from_yo_opt(2020, 100)
+  ///   .and_then(|date| date.with_year(2023))
+  ///   .map(|date| date.ordinal());
+  /// strict_test_support::ensure_eq(
+  ///   (regular, leap_day, moved_ordinal),
+  ///   (NaiveDate::from_ymd_opt(2023, 5, 13), Some(None), Some(99)),
+  ///   "changing the year keeps month and day, even when the ordinal changes",
+  /// )
+  /// .map(drop)
+  /// # }
   /// ```
   fn with_year(&self, year: i32) -> Option<Self>;
 
@@ -145,37 +145,40 @@ pub trait Datelike: Sized {
   /// # Examples
   ///
   /// ```
+  /// # fn main() -> impl std::process::Termination {
   /// use chrono::Datelike;
   /// use chrono::NaiveDate;
   ///
-  /// assert_eq!(
-  ///   NaiveDate::from_ymd_opt(2023, 5, 12).unwrap().with_month(9).unwrap(),
-  ///   NaiveDate::from_ymd_opt(2023, 9, 12).unwrap()
-  /// );
-  /// // Resulting date 2023-09-31 does not exist:
-  /// assert!(NaiveDate::from_ymd_opt(2023, 5, 31).unwrap().with_month(9).is_none());
+  /// let regular = NaiveDate::from_ymd_opt(2023, 5, 12).and_then(|date| date.with_month(9));
+  /// let month_end = NaiveDate::from_ymd_opt(2023, 5, 31).map(|date| date.with_month(9));
+  /// strict_test_support::ensure_eq(
+  ///   (regular, month_end),
+  ///   (NaiveDate::from_ymd_opt(2023, 9, 12), Some(None)),
+  ///   "changing the month rejects a day missing from the target month",
+  /// )
+  /// .map(drop)
+  /// # }
   /// ```
   ///
   /// Don't combine multiple `Datelike::with_*` methods. The intermediate value may not exist.
   /// ```
+  /// # fn main() -> impl std::process::Termination {
   /// use chrono::Datelike;
   /// use chrono::NaiveDate;
   ///
   /// fn with_year_month(date: NaiveDate, year: i32, month: u32) -> Option<NaiveDate> {
   ///   date.with_year(year)?.with_month(month)
   /// }
-  /// let d = NaiveDate::from_ymd_opt(2020, 2, 29).unwrap();
-  /// assert!(with_year_month(d, 2019, 1).is_none()); // fails because of invalid intermediate value
-  ///
-  /// // Correct version:
-  /// fn with_year_month_fixed(date: NaiveDate, year: i32, month: u32) -> Option<NaiveDate> {
-  ///   NaiveDate::from_ymd_opt(year, month, date.day())
-  /// }
-  /// let d = NaiveDate::from_ymd_opt(2020, 2, 29).unwrap();
-  /// assert_eq!(
-  ///   with_year_month_fixed(d, 2019, 1),
-  ///   NaiveDate::from_ymd_opt(2019, 1, 29)
-  /// );
+  /// let leap_day = NaiveDate::from_ymd_opt(2020, 2, 29);
+  /// let sequential = leap_day.map(|date| with_year_month(date, 2019, 1));
+  /// let combined = leap_day.and_then(|date| NaiveDate::from_ymd_opt(2019, 1, date.day()));
+  /// strict_test_support::ensure_eq(
+  ///   (sequential, combined),
+  ///   (Some(None), NaiveDate::from_ymd_opt(2019, 1, 29)),
+  ///   "building the target date in one step avoids the invalid intermediate leap day",
+  /// )
+  /// .map(drop)
+  /// # }
   /// ```
   fn with_month(&self, month: u32) -> Option<Self>;
 
@@ -251,56 +254,38 @@ pub trait Datelike: Sized {
 
   /// Counts the days in the proleptic Gregorian calendar, with January 1, Year 1 (CE) as day 1.
   ///
+  /// # Errors
+  ///
+  /// Returns `None` for an invalid ordinal or a day count outside the range of `i32`.
+  ///
   /// # Examples
   ///
   /// ```
   /// use chrono::Datelike;
   /// use chrono::NaiveDate;
   ///
-  /// assert_eq!(
-  ///   NaiveDate::from_ymd_opt(1970, 1, 1).unwrap().num_days_from_ce(),
-  ///   719_163
-  /// );
-  /// assert_eq!(
-  ///   NaiveDate::from_ymd_opt(2, 1, 1).unwrap().num_days_from_ce(),
-  ///   366
-  /// );
-  /// assert_eq!(
-  ///   NaiveDate::from_ymd_opt(1, 1, 1).unwrap().num_days_from_ce(),
-  ///   1
-  /// );
-  /// assert_eq!(
-  ///   NaiveDate::from_ymd_opt(0, 1, 1).unwrap().num_days_from_ce(),
-  ///   -365
-  /// );
+  /// # fn main() -> impl std::process::Termination {
+  /// let counts = [1970, 2, 1, 0]
+  ///   .map(|year| NaiveDate::from_ymd_opt(year, 1, 1).and_then(|day| day.num_days_from_ce()));
+  /// strict_test_support::ensure_eq(
+  ///   counts,
+  ///   [Some(719_163), Some(366), Some(1), Some(-365)],
+  ///   "January 1 across the Common Era",
+  /// )
+  /// .map(drop)
+  /// # }
   /// ```
-  fn num_days_from_ce(&self) -> i32 {
-    // See test_num_days_from_ce_against_alternative_impl below for a more straightforward
-    // implementation.
-
-    // we know this wouldn't overflow since year is limited to 1/2^13 of i32's full range.
-    let mut year = self.year() - 1;
-    let mut ndays = 0;
-    if year < 0 {
-      let excess = 1 + (-year) / 400;
-      year += excess * 400;
-      ndays -= excess * 146_097;
-    }
-    let div_100 = year / 100;
-    ndays += ((year * 1461) >> 2) - div_100 + (div_100 >> 2);
-    ndays + self.ordinal() as i32
+  fn num_days_from_ce(&self) -> Option<i32> {
+    crate::NaiveDate::checked_common_era_day(self.year(), self.ordinal())
   }
 
-  /// Get the length in days of the month
-  fn num_days_in_month(&self) -> u8 {
-    use num_traits::FromPrimitive;
-    // The value returned from `self.month()` is guaranteed to be in the
-    // range [1,12], which will never result in a `None` value here.
-    let month = Month::from_u32(self.month()).unwrap();
-    // `Month::num_days` will only return `None` if the provided year is out
-    // of range. Since we are passing it directly from a verified date, we
-    // know it is in range, and the result will never be `None`.
-    month.num_days(self.year()).unwrap()
+  /// Get the length of the current calendar month.
+  ///
+  /// # Errors
+  ///
+  /// Returns `None` when the month or local year is outside the range of [`crate::NaiveDate`].
+  fn num_days_in_month(&self) -> Option<u8> {
+    crate::NaiveDate::month_length(self.year(), self.month())
   }
 }
 
@@ -314,7 +299,7 @@ pub trait Timelike: Sized {
   #[inline]
   fn hour12(&self) -> (bool, u32) {
     let hour = self.hour();
-    let mut hour12 = hour % 12;
+    let mut hour12 = hour.rem_euclid(12);
     if hour12 == 0 {
       hour12 = 12;
     }
@@ -364,68 +349,112 @@ pub trait Timelike: Sized {
   /// day. It does not take things like DST transitions into account.
   #[inline]
   fn num_seconds_from_midnight(&self) -> u32 {
-    self.hour() * 3600 + self.minute() * 60 + self.second()
+    self
+      .hour()
+      .saturating_mul(3600)
+      .saturating_add(self.minute().saturating_mul(60))
+      .saturating_add(self.second())
   }
 }
 
 #[cfg(test)]
 mod tests {
-  use super::Datelike;
+  use super::Datelike as _;
+  use super::Timelike as _;
+  use crate::DateTime;
   use crate::Days;
+  use crate::FixedOffset;
   use crate::NaiveDate;
 
-  /// Tests `Datelike::num_days_from_ce` against an alternative implementation.
-  ///
-  /// The alternative implementation is not as short as the current one but it is simpler to
-  /// understand, with less unexplained magic constants.
+  /// Each zoned instant with its era, Common Era day count and seconds since local midnight.
+  type EraReadings = Option<[(DateTime<FixedOffset>, (bool, u32), Option<i32>, u32); 2]>;
+
   #[test]
-  fn test_num_days_from_ce_against_alternative_impl() {
-    /// Returns the number of multiples of `div` in the range `start..end`.
-    ///
-    /// If the range `start..end` is back-to-front, i.e. `start` is greater than `end`, the
-    /// behaviour is defined by the following equation:
-    /// `in_between(start, end, div) == - in_between(end, start, div)`.
-    ///
-    /// When `div` is 1, this is equivalent to `end - start`, i.e. the length of `start..end`.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `div` is not positive.
-    fn in_between(start: i32, end: i32, div: i32) -> i32 {
-      assert!(div > 0, "in_between: nonpositive div = {div}");
-      let start = (start.div_euclid(div), start.rem_euclid(div));
-      let end = (end.div_euclid(div), end.rem_euclid(div));
-      // The lowest multiple of `div` greater than or equal to `start`, divided.
-      let start = start.0 + (start.1 != 0) as i32;
-      // The lowest multiple of `div` greater than or equal to   `end`, divided.
-      let end = end.0 + (end.1 != 0) as i32;
-      end - start
-    }
+  fn trait_defaults_follow_the_local_calendar_across_the_common_era() -> crate::PredicateTest<EraReadings> {
+    let observations = (|| {
+      let utc = NaiveDate::from_ymd_opt(1, 1, 1)?.and_hms_opt(0, 30, 0)?.and_utc();
+      let before = utc.with_timezone(&FixedOffset::west_opt(3600)?).ok()?;
+      let after = utc.fixed_offset();
+      Some([before, after].map(|clock| (clock, clock.year_ce(), clock.num_days_from_ce(), clock.num_seconds_from_midnight())))
+    })();
+    strict_test_support::ensure_that(
+      observations,
+      "the same instant falls on the last BCE day west of UTC and the first CE day in UTC",
+      |readings| {
+        readings.as_ref().is_some_and(
+          |&[
+            (before, earlier_era, earlier_day, earlier_seconds),
+            (after, later_era, later_day, later_seconds),
+          ]| {
+            before.to_utc() == after.to_utc()
+              && before.date_naive() == NaiveDate::from_ymd_opt(0, 12, 31)
+              && after.date_naive() == NaiveDate::from_ymd_opt(1, 1, 1)
+              && (earlier_era, earlier_day, earlier_seconds) == ((false, 1), Some(0), 84_600)
+              && (later_era, later_day, later_seconds) == ((true, 1), Some(1), 1_800)
+          },
+        )
+      },
+    )
+    .map(drop)
+    .map_err(Box::new)
+  }
 
-    /// Alternative implementation to `Datelike::num_days_from_ce`
-    fn num_days_from_ce<Date: Datelike>(date: &Date) -> i32 {
-      let year = date.year();
-      let diff = move |div| in_between(1, year, div);
-      // 365 days a year, one more in leap years. In the gregorian calendar, leap years are all
-      // the multiples of 4 except multiples of 100 but including multiples of 400.
-      date.ordinal() as i32 + 365 * diff(1) + diff(4) - diff(100) + diff(400)
-    }
+  /// January and midyear dates retain both their library counts and the independent Gregorian
+  /// calculation.
+  type CommonEraYear = (i32, [Option<(NaiveDate, Option<i32>, i64)>; 2]);
 
-    for year in NaiveDate::MIN.year()..=NaiveDate::MAX.year() {
-      let jan1_year = NaiveDate::from_ymd_opt(year, 1, 1).unwrap();
-      assert_eq!(jan1_year.num_days_from_ce(), num_days_from_ce(&jan1_year), "on {jan1_year:?}");
-      let mid_year = jan1_year + Days::new(133);
-      assert_eq!(mid_year.num_days_from_ce(), num_days_from_ce(&mid_year), "on {mid_year:?}");
-    }
+  #[test]
+  fn test_num_days_from_ce_against_alternative_impl() -> Result<(), strict_test_support::PredicateFailure<CommonEraYear>> {
+    let reference = |day: NaiveDate| {
+      // Count complete years and Gregorian leap days before this ordinal, including years BCE.
+      let completed = i64::from(day.year()).saturating_sub(1);
+      completed
+        .saturating_mul(365)
+        .saturating_add(completed.div_euclid(4))
+        .saturating_sub(completed.div_euclid(100))
+        .saturating_add(completed.div_euclid(400))
+        .saturating_add(i64::from(day.ordinal()))
+    };
+    (NaiveDate::MIN.year()..=NaiveDate::MAX.year()).try_for_each(|year| {
+      let january = NaiveDate::from_ymd_opt(year, 1, 1);
+      let samples = [january, january.and_then(|first| first + Days::new(133))]
+        .map(|day| day.map(|calendar_day| (calendar_day, calendar_day.num_days_from_ce(), reference(calendar_day))));
+      strict_test_support::ensure_that(
+        (year, samples),
+        "both dates agree with independent Gregorian leap-day counts",
+        |&(_, days)| {
+          days
+            .iter()
+            .all(|day| day.is_some_and(|(_, actual, expected)| actual.map(i64::from) == Some(expected)))
+        },
+      )
+      .map(drop)
+    })
   }
 
   #[test]
-  fn test_num_days_in_month() {
-    let feb_leap_year = NaiveDate::from_ymd_opt(2004, 2, 1).unwrap();
-    assert_eq!(feb_leap_year.num_days_in_month(), 29);
-    let feb = feb_leap_year.with_year(2005).unwrap();
-    assert_eq!(feb.num_days_in_month(), 28);
-    let march = feb.with_month(3).unwrap();
-    assert_eq!(march.num_days_in_month(), 31);
+  fn test_num_days_in_month() -> crate::ComparisonTest<[Option<u8>; 5]> {
+    let february = NaiveDate::from_ymd_opt(2004, 2, 1);
+    let following = february.and_then(|day| day.with_year(2005));
+    let march = following.and_then(|day| day.with_month(3));
+    let outside = |utc: DateTime<crate::Utc>, seconds| {
+      let offset = FixedOffset::east_opt(seconds)?;
+      let Ok(zoned) = utc.with_timezone(&offset);
+      zoned.num_days_in_month()
+    };
+    let actual = [
+      february.and_then(|day| day.num_days_in_month()),
+      following.and_then(|day| day.num_days_in_month()),
+      march.and_then(|day| day.num_days_in_month()),
+      outside(DateTime::<crate::Utc>::MIN_UTC, -1),
+      outside(DateTime::<crate::Utc>::MAX_UTC, 1),
+    ];
+    strict_test_support::ensure_eq(
+      actual,
+      [Some(29), Some(28), Some(31), None, None],
+      "month lengths and both out-of-range local years",
+    )
+    .map(drop)
+    .map_err(Box::new)
   }
 }

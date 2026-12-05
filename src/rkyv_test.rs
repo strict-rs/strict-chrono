@@ -1,160 +1,176 @@
-//! Shared allocation-free archive helpers and integration-contract tests.
-
-use core::mem::MaybeUninit;
-
-use rkyv::Archive;
-use rkyv::Deserialize;
-use rkyv::Serialize;
-use rkyv::api::low::LowSerializer;
-use rkyv::api::low::LowValidator;
-use rkyv::api::low::from_bytes;
-use rkyv::api::low::to_bytes_in_with_alloc;
-use rkyv::bytecheck::CheckBytes;
-use rkyv::de::pooling::Unpool;
-use rkyv::rancor::Failure;
-use rkyv::rancor::Strategy;
-use rkyv::ser::allocator::SubAllocator;
-use rkyv::ser::writer::Buffer;
-use rkyv::util::Align;
-
-/// Fixed storage available to the archive writer and scratch allocator.
-const ARCHIVE_CAPACITY: usize = 256;
-
-/// Archives and checked-decodes one value without enabling `rkyv/alloc`.
-pub(crate) fn roundtrip<T>(value: &T) -> Result<T, Failure>
-where
-  T: Archive,
-  for<'output, 'scratch> T: Serialize<LowSerializer<Buffer<'output>, SubAllocator<'scratch>, Failure>>,
-  T::Archived: for<'bytes> CheckBytes<LowValidator<'bytes, Failure>> + Deserialize<T, Strategy<Unpool, Failure>>,
-{
-  let mut output = Align([MaybeUninit::<u8>::uninit(); ARCHIVE_CAPACITY]);
-  let mut scratch = [MaybeUninit::<u8>::uninit(); ARCHIVE_CAPACITY];
-  let bytes = to_bytes_in_with_alloc::<_, _, Failure>(value, Buffer::from(&mut *output), SubAllocator::new(&mut scratch))?;
-  from_bytes::<T, Failure>(&bytes)
-}
-
-/// Archives one value and lets a test inspect its initialized byte slice.
-pub(crate) fn inspect_archive<T, R>(value: &T, inspect: impl FnOnce(&[u8]) -> R) -> Result<R, Failure>
-where
-  for<'output, 'scratch> T: Serialize<LowSerializer<Buffer<'output>, SubAllocator<'scratch>, Failure>>,
-{
-  let mut output = Align([MaybeUninit::<u8>::uninit(); ARCHIVE_CAPACITY]);
-  let mut scratch = [MaybeUninit::<u8>::uninit(); ARCHIVE_CAPACITY];
-  let bytes = to_bytes_in_with_alloc::<_, _, Failure>(value, Buffer::from(&mut *output), SubAllocator::new(&mut scratch))?;
-  Ok(inspect(&bytes))
-}
+//! Integration tests for checked Chrono archives.
 
 #[cfg(test)]
 mod tests {
-  use super::inspect_archive;
-  use super::roundtrip;
+  use rkyv::api::low::from_bytes;
+  use rkyv::rancor::Failure;
+  use strict_test_support::PredicateFailure;
+  use strict_test_support::ensure_that;
+
   use crate::DateTime;
   use crate::FixedOffset;
   use crate::Month;
   use crate::NaiveDate;
   use crate::NaiveDateTime;
-  use crate::NaiveTime;
+  use crate::Offset as _;
   use crate::TimeDelta;
   use crate::TimeZone;
   use crate::Utc;
   use crate::Weekday;
+  use crate::rkyv::ArchiveCheck;
+  #[cfg(feature = "clock")]
+  use crate::rkyv::ArchiveFailure;
+  use crate::rkyv::check_archives;
+  use crate::rkyv::inspect_archive;
+  use crate::zoned_reading;
+
+  /// Instant equality on its own ignores the stored timezone offset.
+  fn same_zoned_reading<Zone: TimeZone>(original: &DateTime<Zone>, decoded: &DateTime<Zone>) -> bool {
+    original.naive_utc() == decoded.naive_utc() && original.offset().fix() == decoded.offset().fix()
+  }
+
+  /// A successfully constructed datetime fixture and the original and decoded readings.
+  type ZonedArchive<Zone> = Option<ArchiveCheck<DateTime<Zone>, 1>>;
+  /// Checked archives for the same wall time in UTC and a fixed offset.
+  type ZonedArchiveReadings = (ZonedArchive<Utc>, ZonedArchive<FixedOffset>);
 
   #[test]
-  fn rkyv_roundtrips_timezone_aware_values() {
-    let naive = NaiveDate::from_ymd_opt(2024, 2, 29)
-      .unwrap()
-      .and_time(NaiveTime::from_hms_nano_opt(23, 59, 59, 999_999_999).unwrap());
-    let utc = DateTime::<Utc>::from_naive_utc_and_offset(naive, Utc);
-    assert_eq!(roundtrip(&utc).unwrap(), utc);
-
-    let offset = FixedOffset::east_opt(5 * 60 * 60 + 30 * 60).unwrap();
-    let fixed = offset.from_local_datetime(&naive).single().unwrap();
-    assert_eq!(roundtrip(&fixed).unwrap(), fixed);
+  fn rkyv_roundtrips_timezone_aware_values() -> crate::PredicateTest<ZonedArchiveReadings> {
+    let calendar = (2024, 2, 29);
+    let clock = (23, 59, 59, 999_999_999);
+    let utc = zoned_reading(&Utc, calendar, clock)
+      .single()
+      .map(|reading| check_archives([reading], same_zoned_reading));
+    let fixed = FixedOffset::east_opt(19_800)
+      .and_then(|zone| zoned_reading(&zone, calendar, clock).single())
+      .map(|reading| check_archives([reading], same_zoned_reading));
+    ensure_that(
+      (utc, fixed),
+      "UTC and +05:30 preserve the leap-day time, offset and nanoseconds",
+      |readings| matches!(readings, (Some(Ok(_)), Some(Ok(_)))),
+    )
+    .map(drop)
+    .map_err(Box::new)
   }
 
   #[test]
   #[cfg(feature = "clock")]
-  fn rkyv_roundtrips_local_datetime() {
+  fn rkyv_roundtrips_local_datetime() -> Result<(), PredicateFailure<ZonedArchive<crate::Local>>> {
     use crate::Local;
 
-    let local = Local.with_ymd_and_hms(2024, 2, 29, 12, 34, 56).earliest().unwrap();
-    assert_eq!(roundtrip(&local).unwrap(), local);
-  }
-
-  #[test]
-  fn rkyv_rejects_corrupt_enum_discriminant() {
-    inspect_archive(&Month::January, |bytes| {
-      let mut corrupt = [0_u8; 1];
-      corrupt.copy_from_slice(bytes);
-      corrupt[0] = u8::MAX;
-      assert!(rkyv::api::low::from_bytes::<Month, rkyv::rancor::Failure>(&corrupt).is_err());
+    let local = Local
+      .with_ymd_and_hms(2024, 2, 29, 12, 34, 56)
+      .earliest()
+      .map(|reading| check_archives([reading], same_zoned_reading));
+    ensure_that(local, "local archive retains the offset attached to the instant", |reading| {
+      matches!(reading, Some(Ok(_)))
     })
-    .unwrap();
+    .map(drop)
+  }
+
+  /// Checked decoding of an original one-byte archive and a damaged version of the same bytes.
+  type DamagedArchive<Reading> = Result<Option<(u8, Result<Reading, Failure>, Result<Reading, Failure>)>, Failure>;
+
+  #[test]
+  fn rkyv_rejects_corrupt_enum_discriminant() -> Result<(), PredicateFailure<DamagedArchive<Month>>> {
+    let reading = inspect_archive(&Month::January, |bytes| {
+      let &[tag] = bytes else { return None };
+      let original = from_bytes::<Month, Failure>(bytes);
+      let corrupt = from_bytes::<Month, Failure>(&[u8::MAX]);
+      Some((tag, original, corrupt))
+    });
+    ensure_that(
+      reading,
+      "the valid month tag decodes and its invalid replacement is rejected",
+      |archive| matches!(archive, Ok(Some((tag, Ok(Month::January), Err(_)))) if *tag != u8::MAX),
+    )
+    .map(drop)
   }
 
   #[test]
-  fn rkyv_rejects_truncated_archive() {
-    inspect_archive(&Weekday::Mon, |bytes| {
-      assert!(rkyv::api::low::from_bytes::<Weekday, rkyv::rancor::Failure>(&bytes[..0]).is_err());
+  fn rkyv_rejects_truncated_archive() -> Result<(), PredicateFailure<DamagedArchive<Weekday>>> {
+    let reading = inspect_archive(&Weekday::Mon, |bytes| {
+      let (last, prefix) = bytes.split_last()?;
+      Some((*last, from_bytes::<Weekday, Failure>(bytes), from_bytes::<Weekday, Failure>(prefix)))
+    });
+    ensure_that(
+      reading,
+      "removing the last byte of a valid Monday archive prevents decoding",
+      |archive| matches!(archive, Ok(Some((_, Ok(Weekday::Mon), Err(_))))),
+    )
+    .map(drop)
+  }
+
+  #[test]
+  fn rkyv_roundtrips_representative_naive_datetime() -> crate::PredicateTest<Option<ArchiveCheck<NaiveDateTime, 1>>> {
+    let leap_day = NaiveDate::from_ymd_opt(2000, 2, 29)
+      .and_then(|date| date.and_hms_milli_opt(6, 7, 8, 901))
+      .map(|reading| check_archives([reading], PartialEq::eq));
+    ensure_that(leap_day, "naive leap-day datetime preserves its 901 milliseconds", |reading| {
+      matches!(reading, Some(Ok(_)))
     })
-    .unwrap();
+    .map(drop)
+    .map_err(Box::new)
   }
 
+  /// Archive checks for both limits of the signed duration and calendar enums.
+  type CalendarBounds = (ArchiveCheck<TimeDelta, 2>, ArchiveCheck<Month, 2>, ArchiveCheck<Weekday, 2>);
+
   #[test]
-  fn rkyv_roundtrips_representative_naive_datetime() {
-    let value = NaiveDateTime::new(
-      NaiveDate::from_ymd_opt(2000, 2, 29).unwrap(),
-      NaiveTime::from_hms_milli_opt(6, 7, 8, 901).unwrap(),
-    );
-    assert_eq!(roundtrip(&value).unwrap(), value);
+  fn rkyv_roundtrips_duration_and_enum_boundaries() -> Result<(), Box<PredicateFailure<CalendarBounds>>> {
+    let spans = check_archives([TimeDelta::MIN, TimeDelta::MAX], PartialEq::eq);
+    let months = check_archives([Month::January, Month::December], PartialEq::eq);
+    let weekdays = check_archives([Weekday::Mon, Weekday::Sun], PartialEq::eq);
+    ensure_that(
+      (spans, months, weekdays),
+      "both duration and calendar enum endpoints round-trip",
+      |bounds| matches!(bounds, (Ok(_), Ok(_), Ok(_))),
+    )
+    .map(drop)
+    .map_err(Box::new)
   }
 
+  /// The fixed-offset bounds, zero offset, and the UTC marker.
+  type OffsetBounds = ([(i32, Option<ArchiveCheck<FixedOffset, 1>>); 3], ArchiveCheck<Utc, 1>);
+
   #[test]
-  fn rkyv_roundtrips_duration_and_enum_boundaries() {
-    assert_eq!(roundtrip(&TimeDelta::MIN).unwrap(), TimeDelta::MIN);
-    assert_eq!(roundtrip(&TimeDelta::MAX).unwrap(), TimeDelta::MAX);
-    assert_eq!(roundtrip(&Month::January).unwrap(), Month::January);
-    assert_eq!(roundtrip(&Month::December).unwrap(), Month::December);
-    assert_eq!(roundtrip(&Weekday::Mon).unwrap(), Weekday::Mon);
-    assert_eq!(roundtrip(&Weekday::Sun).unwrap(), Weekday::Sun);
+  fn rkyv_roundtrips_offset_boundaries_and_zst() -> Result<(), Box<PredicateFailure<OffsetBounds>>> {
+    let fixed = [-86_399, 0, 86_399].map(|seconds| {
+      (
+        seconds,
+        FixedOffset::east_opt(seconds).map(|offset| check_archives([offset], PartialEq::eq)),
+      )
+    });
+    let utc = check_archives([Utc], PartialEq::eq);
+    ensure_that((fixed, utc), "offset bounds, zero displacement and UTC round-trip", |samples| {
+      samples.1.is_ok() && samples.0.iter().all(|sample| matches!(sample.1, Some(Ok(_))))
+    })
+    .map(drop)
+    .map_err(Box::new)
   }
 
-  #[test]
-  fn rkyv_roundtrips_offset_boundaries_and_zst() {
-    let minimum = FixedOffset::west_opt(86_399).unwrap();
-    let zero = FixedOffset::east_opt(0).unwrap();
-    let maximum = FixedOffset::east_opt(86_399).unwrap();
-
-    assert_eq!(roundtrip(&minimum).unwrap(), minimum);
-    assert_eq!(roundtrip(&zero).unwrap(), zero);
-    assert_eq!(roundtrip(&maximum).unwrap(), maximum);
-    assert_eq!(roundtrip(&Utc).unwrap(), Utc);
-  }
+  /// Absolute calendar endpoints with UTC and fixed zone representations.
+  type DateTimeBounds = (ArchiveCheck<DateTime<Utc>, 2>, ArchiveCheck<DateTime<FixedOffset>, 2>);
 
   #[test]
-  fn rkyv_roundtrips_datetime_boundaries() {
-    let zero = FixedOffset::east_opt(0).unwrap();
-    let utc_min = DateTime::<Utc>::MIN_UTC;
-    let utc_max = DateTime::<Utc>::MAX_UTC;
-    let fixed_min = DateTime::<FixedOffset>::from_naive_utc_and_offset(NaiveDateTime::MIN, zero);
-    let fixed_max = DateTime::<FixedOffset>::from_naive_utc_and_offset(NaiveDateTime::MAX, zero);
-
-    assert_eq!(roundtrip(&utc_min).unwrap(), utc_min);
-    assert_eq!(roundtrip(&utc_max).unwrap(), utc_max);
-    assert_eq!(roundtrip(&fixed_min).unwrap(), fixed_min);
-    assert_eq!(roundtrip(&fixed_max).unwrap(), fixed_max);
+  fn rkyv_roundtrips_datetime_boundaries() -> Result<(), Box<PredicateFailure<DateTimeBounds>>> {
+    let endpoints = [DateTime::<Utc>::MIN_UTC, DateTime::<Utc>::MAX_UTC];
+    let utc = check_archives(endpoints, same_zoned_reading);
+    let fixed = check_archives(endpoints.map(|datetime| datetime.fixed_offset()), same_zoned_reading);
+    ensure_that((utc, fixed), "both extrema preserve their instant and offset", |bounds| {
+      matches!(bounds, (Ok(_), Ok(_)))
+    })
+    .map(drop)
+    .map_err(Box::new)
   }
 
   #[test]
   #[cfg(feature = "clock")]
-  fn rkyv_roundtrips_local_datetime_boundaries() {
+  fn rkyv_roundtrips_local_datetime_boundaries() -> Result<(), ArchiveFailure<DateTime<crate::Local>, 2>> {
     use crate::Local;
 
-    let zero = FixedOffset::east_opt(0).unwrap();
-    let minimum = DateTime::<Local>::from_naive_utc_and_offset(NaiveDateTime::MIN, zero);
-    let maximum = DateTime::<Local>::from_naive_utc_and_offset(NaiveDateTime::MAX, zero);
-
-    assert_eq!(roundtrip(&minimum).unwrap(), minimum);
-    assert_eq!(roundtrip(&maximum).unwrap(), maximum);
+    let endpoints =
+      [NaiveDateTime::MIN, NaiveDateTime::MAX].map(|instant| DateTime::<Local>::from_naive_utc_and_offset(instant, Utc.fix()));
+    check_archives(endpoints, same_zoned_reading).map(drop)
   }
 }

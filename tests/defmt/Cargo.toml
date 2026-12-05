@@ -1,0 +1,24 @@
+[package]
+name = "chrono-defmt-tests"
+version = "0.5.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+# Keep the Linux host logger, decoder and linker settings outside the Chrono workspace.
+[workspace]
+
+[[bin]]
+name = "chrono-defmt-tests"
+path = "src/main.rs"
+test = false
+
+[dependencies]
+chrono = { path = "../..", default-features = false, features = ["alloc", "defmt"] }
+defmt = "=1.2.0"
+defmt-stdout = "0.1.4"
+
+[dev-dependencies]
+defmt-decoder = "=1.2.0"
+strict-test-support = { git = "https://github.com/earthlings-dev/strict-test-support-rs.git", branch = "main", default-features = false }
+thiserror = "2"

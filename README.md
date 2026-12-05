@@ -76,23 +76,12 @@ Optional features:
 The `rkyv-16`, `rkyv-32`, and `rkyv-64` selectors are mutually exclusive with one another. Each
 selector implies the base `rkyv` integration, as does `rkyv-validation`.
 
-`rkyv` `0.8` archives are not compatible with `rkyv` `0.7` archives. This workspace includes
-[`chrono-rkyv-migrate`](./chrono-rkyv-migrate), an unpublished companion library and CLI that
-checked-decodes the frozen `0.7` chrono layouts and emits canonical little-endian `0.8` archives.
-Choose the legacy pointer width and endianness at compile time; application containers and custom
-timezone schemas provide their own decoder through the companion's `LegacyDecode` extension trait.
-See the [rkyv `0.8.0` release notes] for the upstream format boundary.
-
 [serde]: https://github.com/serde-rs/serde
 [rkyv]: https://github.com/rkyv/rkyv
-[rkyv `0.8.0` release notes]: https://github.com/rkyv/rkyv/releases/tag/0.8.0
 
 ## Rust version requirements
 
-The Minimum Supported Rust Version (MSRV) is currently **Rust 1.62.0**.
-
-The MSRV is explicitly tested in CI. It may be bumped in minor releases, but this is not done
-lightly.
+This fork requires Rust `1.100` or newer and uses the `2024` edition. The default development toolchain tracks `stable`.
 
 ## License
 

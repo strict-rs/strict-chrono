@@ -1,0 +1,13 @@
+[[ignore]]
+fingerprint = "57e0525cb7f7825f"
+reason = "Numeric, Fixed, OffsetPrecision, ParseErrorKind, Month, Weekday, and SecondsFormat declare distinct static defmt labels. The tables share the defmt_enum! encoder, and their literals preserve each enum’s decoded names in nested logs."
+members = [
+    "normalized token window (src/format.rs:347-354)",
+    "normalized token window (src/format.rs:476-483)",
+    "normalized token window (src/format.rs:583-590)",
+    "normalized token window (src/format.rs:795-802)",
+    "normalized token window (src/month.rs:70-77)",
+    "normalized token window (src/weekday.rs:73-80)",
+    "normalized token window (src/format/formatting.rs:460-467)",
+]
+member_fingerprints = ["a28934f6e93e45d2"]

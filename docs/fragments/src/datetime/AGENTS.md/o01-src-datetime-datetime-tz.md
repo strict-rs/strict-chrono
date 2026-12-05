@@ -1,3 +1,3 @@
 # src/datetime — `DateTime<Tz>`
 
-Owns the timezone-aware combined date-and-time type `DateTime<Tz: TimeZone>`, its serde integration (`serde.rs`, gated on the `serde` feature), and its tests (`tests.rs`).
+`src/datetime.rs` defines `DateTime<Tz: TimeZone>`. Its submodules in `src/datetime/` own the platform clock conversions, the feature-gated serde integration, and the corresponding tests.

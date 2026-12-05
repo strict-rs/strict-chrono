@@ -18,22 +18,23 @@ fn bench_date_from_ymd(c: &mut Criterion) {
     });
 }
 
-fn bench_datetime_parse_from_rfc2822(c: &mut Criterion) {
-    c.bench_function("bench_datetime_parse_from_rfc2822", |b| {
-        b.iter(|| {
-            let str = black_box("Wed, 18 Feb 2015 23:16:09 +0000");
-            DateTime::parse_from_rfc2822(str).unwrap()
-        })
-    });
-}
-
-fn bench_datetime_parse_from_rfc3339(c: &mut Criterion) {
-    c.bench_function("bench_datetime_parse_from_rfc3339", |b| {
-        b.iter(|| {
-            let str = black_box("2015-02-18T23:59:60.234567+05:00");
-            DateTime::parse_from_rfc3339(str).unwrap()
-        })
-    });
+fn bench_datetime_parse_from_rfc(c: &mut Criterion) {
+    type Parser = fn(&str) -> chrono::ParseResult<DateTime<FixedOffset>>;
+    let examples: [(&str, &str, Parser); 2] = [
+        (
+            "bench_datetime_parse_from_rfc2822",
+            "Wed, 18 Feb 2015 23:16:09 +0000",
+            DateTime::parse_from_rfc2822,
+        ),
+        (
+            "bench_datetime_parse_from_rfc3339",
+            "2015-02-18T23:59:60.234567+05:00",
+            DateTime::parse_from_rfc3339,
+        ),
+    ];
+    for (name, source, parse) in examples {
+        c.bench_function(name, |b| b.iter(|| parse(black_box(source))));
+    }
 }
 
 fn bench_datetime_from_str(c: &mut Criterion) {
@@ -46,44 +47,23 @@ fn bench_datetime_from_str(c: &mut Criterion) {
     });
 }
 
+/// 2018-01-11 10:05:13.084660 at UTC+08:00, shared by the three wire-format benchmarks.
+const RFC_SAMPLE: DateTime<FixedOffset> = DateTime::from_naive_utc_and_offset(
+    DateTime::from_timestamp_nanos(1_515_636_313_084_660_000).naive_utc(),
+    FixedOffset::east_opt(28_800).unwrap(),
+);
+
 fn bench_datetime_to_rfc2822(c: &mut Criterion) {
-    let pst = FixedOffset::east_opt(8 * 60 * 60).unwrap();
-    let dt = pst
-        .from_local_datetime(
-            &NaiveDate::from_ymd_opt(2018, 1, 11)
-                .unwrap()
-                .and_hms_nano_opt(10, 5, 13, 84_660_000)
-                .unwrap(),
-        )
-        .unwrap();
-    c.bench_function("bench_datetime_to_rfc2822", |b| b.iter(|| black_box(dt).to_rfc2822()));
+    c.bench_function("bench_datetime_to_rfc2822", |b| b.iter(|| black_box(RFC_SAMPLE).to_rfc2822()));
 }
 
 fn bench_datetime_to_rfc3339(c: &mut Criterion) {
-    let pst = FixedOffset::east_opt(8 * 60 * 60).unwrap();
-    let dt = pst
-        .from_local_datetime(
-            &NaiveDate::from_ymd_opt(2018, 1, 11)
-                .unwrap()
-                .and_hms_nano_opt(10, 5, 13, 84_660_000)
-                .unwrap(),
-        )
-        .unwrap();
-    c.bench_function("bench_datetime_to_rfc3339", |b| b.iter(|| black_box(dt).to_rfc3339()));
+    c.bench_function("bench_datetime_to_rfc3339", |b| b.iter(|| black_box(RFC_SAMPLE).to_rfc3339()));
 }
 
 fn bench_datetime_to_rfc3339_opts(c: &mut Criterion) {
-    let pst = FixedOffset::east_opt(8 * 60 * 60).unwrap();
-    let dt = pst
-        .from_local_datetime(
-            &NaiveDate::from_ymd_opt(2018, 1, 11)
-                .unwrap()
-                .and_hms_nano_opt(10, 5, 13, 84_660_000)
-                .unwrap(),
-        )
-        .unwrap();
     c.bench_function("bench_datetime_to_rfc3339_opts", |b| {
-        b.iter(|| black_box(dt).to_rfc3339_opts(SecondsFormat::Nanos, true))
+        b.iter(|| black_box(RFC_SAMPLE).to_rfc3339_opts(SecondsFormat::Nanos, true))
     });
 }
 
@@ -99,9 +79,7 @@ fn bench_year_flags_from_year(c: &mut Criterion) {
 
 fn bench_get_local_time(c: &mut Criterion) {
     c.bench_function("bench_get_local_time", |b| {
-        b.iter(|| {
-            let _ = Local::now();
-        })
+        b.iter(Local::try_now)
     });
 }
 
@@ -171,14 +149,14 @@ fn bench_parse_strftime_localized(c: &mut Criterion) {
 }
 
 fn bench_format(c: &mut Criterion) {
-    let dt = Local::now();
+    let dt = format_sample();
     c.bench_function("bench_format", |b| {
-        b.iter(|| format!("{}", black_box(dt).format("%Y-%m-%dT%H:%M:%S%.f%:z")))
+        b.iter(|| format!("{}", black_box(dt).format_with_pattern("%Y-%m-%dT%H:%M:%S%.f%:z")))
     });
 }
 
 fn bench_format_with_items(c: &mut Criterion) {
-    let dt = Local::now();
+    let dt = format_sample();
     let items: Vec<_> = StrftimeItems::new("%Y-%m-%dT%H:%M:%S%.f%:z").collect();
     c.bench_function("bench_format_with_items", |b| {
         b.iter(|| format!("{}", black_box(dt).format_with_items(items.iter())))
@@ -187,17 +165,17 @@ fn bench_format_with_items(c: &mut Criterion) {
 
 fn benches_delayed_format(c: &mut Criterion) {
     let mut group = c.benchmark_group("delayed_format");
-    let dt = Local::now();
+    let dt = format_sample();
     group.bench_function(BenchmarkId::new("with_display", dt), |b| {
         b.iter_batched(
-            || dt.format("%Y-%m-%dT%H:%M:%S%.f%:z"),
+            || dt.format_with_pattern("%Y-%m-%dT%H:%M:%S%.f%:z"),
             |df| black_box(df).to_string(),
             criterion::BatchSize::SmallInput,
         )
     });
     group.bench_function(BenchmarkId::new("with_string_buffer", dt), |b| {
         b.iter_batched(
-            || (dt.format("%Y-%m-%dT%H:%M:%S%.f%:z"), String::with_capacity(256)),
+            || (dt.format_with_pattern("%Y-%m-%dT%H:%M:%S%.f%:z"), String::with_capacity(256)),
             |(df, string)| black_box(df).write_to(&mut black_box(string)),
             criterion::BatchSize::SmallInput,
         )
@@ -205,7 +183,7 @@ fn benches_delayed_format(c: &mut Criterion) {
 }
 
 fn bench_format_manual(c: &mut Criterion) {
-    let dt = Local::now();
+    let dt = format_sample();
     c.bench_function("bench_format_manual", |b| {
         b.iter(|| {
             black_box(dt);
@@ -225,6 +203,11 @@ fn bench_format_manual(c: &mut Criterion) {
     });
 }
 
+/// A fixed-offset timestamp with a nonzero nine-digit fraction for the formatting comparisons.
+fn format_sample() -> DateTime<FixedOffset> {
+    DateTime::from_timestamp_nanos(1_708_855_234_123_456_789).fixed_offset()
+}
+
 fn bench_naivedate_add_signed(c: &mut Criterion) {
     let date = NaiveDate::from_ymd_opt(2023, 7, 29).unwrap();
     let extra = TimeDelta::try_days(25).unwrap();
@@ -234,17 +217,19 @@ fn bench_naivedate_add_signed(c: &mut Criterion) {
 }
 
 fn bench_datetime_with(c: &mut Criterion) {
-    let dt = FixedOffset::east_opt(3600).unwrap().with_ymd_and_hms(2023, 9, 23, 7, 36, 0).unwrap();
+    const MORNING: DateTime<FixedOffset> = DateTime::from_naive_utc_and_offset(
+        DateTime::from_timestamp_nanos(1_695_450_960_000_000_000).naive_utc(),
+        FixedOffset::east_opt(3_600).unwrap(),
+    );
     c.bench_function("bench_datetime_with", |b| {
-        b.iter(|| black_box(black_box(dt).with_hour(12)).unwrap())
+        b.iter(|| black_box(MORNING).with_hour(12))
     });
 }
 
 criterion_group!(
     benches,
     bench_date_from_ymd,
-    bench_datetime_parse_from_rfc2822,
-    bench_datetime_parse_from_rfc3339,
+    bench_datetime_parse_from_rfc,
     bench_datetime_from_str,
     bench_datetime_to_rfc2822,
     bench_datetime_to_rfc3339,

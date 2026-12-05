@@ -1,30 +1,20 @@
 //! Types related to a time zone.
 
-use std::cmp::Ordering;
 use std::fmt;
-use std::fs::File;
-use std::fs::{
-  self,
-};
-use std::io::Read;
-use std::io::{
-  self,
-};
+use std::fs;
+use std::io;
 use std::path::Path;
-use std::path::PathBuf;
-use std::str;
 
-use super::DAYS_PER_WEEK;
-use super::Error;
 use super::SECONDS_PER_DAY;
+use super::ZoneError;
 use super::parser;
-use super::rule::AlternateTime;
 use super::rule::TransitionRule;
+use crate::MappedLocalTime;
 use crate::NaiveDateTime;
 
 /// Time zone
 #[derive(Debug, Clone, Eq, PartialEq)]
-pub(crate) struct TimeZone {
+pub(in crate::offset::local) struct TimeZone {
   /// List of transitions
   transitions:      Vec<Transition>,
   /// List of local time types (cannot be empty)
@@ -36,18 +26,21 @@ pub(crate) struct TimeZone {
 }
 
 impl TimeZone {
-  /// Returns local time zone.
-  ///
-  /// This method in not supported on non-UNIX platforms, and returns the UTC time zone instead.
-  pub(crate) fn local(env_tz: Option<&str>) -> Result<Self, Error> {
-    match env_tz {
-      Some(tz) => Self::from_posix_tz(tz),
-      None => Self::from_posix_tz("localtime"),
-    }
+  /// Read the configured timezone or the operating system's `/etc/localtime` rules.
+  #[allow(
+    clippy::single_call_fn,
+    reason = "distinguishes an unset TZ environment, which uses the system timezone file, from an explicitly empty rule, which uses UTC"
+  )]
+  pub(in crate::offset::local) fn local(env_tz: Option<&str>) -> Result<Self, ZoneError> {
+    Self::from_posix_tz(env_tz.unwrap_or("localtime"))
   }
 
   /// Construct a time zone from a POSIX TZ string, as described in [the POSIX documentation of the `TZ` environment variable](https://pubs.opengroup.org/onlinepubs/9699919799/basedefs/V1_chap08.html).
-  fn from_posix_tz(tz_string: &str) -> Result<Self, Error> {
+  #[allow(
+    clippy::single_call_fn,
+    reason = "owns the POSIX TZ selection order across the default path, named rule files and inline transition strings"
+  )]
+  fn from_posix_tz(tz_string: &str) -> Result<Self, ZoneError> {
     // It is commonly agreed (but not standard) that setting an empty `TZ=` uses UTC.
     if tz_string.is_empty() {
       return Ok(Self::utc());
@@ -65,31 +58,17 @@ impl TimeZone {
       }
     }
 
-    let mut chars = tz_string.chars();
-    if chars.next() == Some(':') {
-      return Self::from_file(&mut find_tz_file(chars.as_str())?);
-    }
-
-    if let Ok(mut file) = find_tz_file(tz_string) {
-      return Self::from_file(&mut file);
+    let required_file = tz_string.strip_prefix(':');
+    match read_tz_file(Path::new(required_file.unwrap_or(tz_string))) {
+      Ok(bytes) => return Self::from_tz_data(&bytes),
+      Err(error) if required_file.is_none() && missing_path(&error) => {}
+      Err(error) => return Err(error.into()),
     }
 
     // TZ string extensions are not allowed
-    let tz_string = tz_string.trim_matches(|c: char| c.is_ascii_whitespace());
-    let rule = TransitionRule::from_tz_string(tz_string.as_bytes(), false)?;
-    Self::new(
-      vec![],
-      match rule {
-        TransitionRule::Fixed(local_time_type) => vec![local_time_type],
-        TransitionRule::Alternate(AlternateTime {
-          std,
-          dst,
-          ..
-        }) => vec![std, dst],
-      },
-      vec![],
-      Some(rule),
-    )
+    let inline = tz_string.trim_matches(|character: char| character.is_ascii_whitespace());
+    let rule = TransitionRule::from_tz_string(inline.as_bytes(), false)?;
+    Self::new(vec![], rule.local_time_types().collect(), vec![], Some(&rule))
   }
 
   /// Construct a time zone
@@ -97,44 +76,27 @@ impl TimeZone {
     transitions: Vec<Transition>,
     local_time_types: Vec<LocalTimeType>,
     leap_seconds: Vec<LeapSecond>,
-    extra_rule: Option<TransitionRule>,
-  ) -> Result<Self, Error> {
+    extra_rule: Option<&TransitionRule>,
+  ) -> Result<Self, ZoneError> {
     let new = Self {
       transitions,
       local_time_types,
       leap_seconds,
-      extra_rule,
+      extra_rule: extra_rule.copied(),
     };
-    new.as_ref().validate()?;
+    new.validate()?;
     Ok(new)
   }
 
   /// Construct a time zone from the contents of a time zone file
-  fn from_file(file: &mut File) -> Result<Self, Error> {
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
-    Self::from_tz_data(&bytes)
-  }
-
-  /// Construct a time zone from the contents of a time zone file
   ///
-  /// Parse TZif data as described in [RFC 8536](https://datatracker.ietf.org/doc/html/rfc8536).
-  pub(crate) fn from_tz_data(bytes: &[u8]) -> Result<Self, Error> {
+  /// Parse `TZif` data as described in [RFC 8536](https://datatracker.ietf.org/doc/html/rfc8536).
+  pub(in crate::offset::local) fn from_tz_data(bytes: &[u8]) -> Result<Self, ZoneError> {
     parser::parse(bytes)
   }
 
-  /// Construct a time zone with the specified UTC offset in seconds
-  fn fixed(ut_offset: i32) -> Result<Self, Error> {
-    Ok(Self {
-      transitions:      Vec::new(),
-      local_time_types: vec![LocalTimeType::with_offset(ut_offset)?],
-      leap_seconds:     Vec::new(),
-      extra_rule:       None,
-    })
-  }
-
   /// Construct the time zone associated to UTC
-  pub(crate) fn utc() -> Self {
+  pub(in crate::offset::local) fn utc() -> Self {
     Self {
       transitions:      Vec::new(),
       local_time_types: vec![LocalTimeType::UTC],
@@ -144,317 +106,166 @@ impl TimeZone {
   }
 
   /// Find the local time type associated to the time zone at the specified Unix time in seconds
-  pub(crate) fn find_local_time_type(&self, unix_time: i64) -> Result<&LocalTimeType, Error> {
-    self.as_ref().find_local_time_type(unix_time)
-  }
-
-  pub(crate) fn find_local_time_type_from_local(&self, local_time: NaiveDateTime) -> Result<crate::MappedLocalTime<LocalTimeType>, Error> {
-    self.as_ref().find_local_time_type_from_local(local_time)
-  }
-
-  /// Returns a reference to the time zone
-  fn as_ref(&self) -> TimeZoneRef<'_> {
-    TimeZoneRef {
-      transitions:      &self.transitions,
-      local_time_types: &self.local_time_types,
-      leap_seconds:     &self.leap_seconds,
-      extra_rule:       &self.extra_rule,
-    }
-  }
-}
-
-/// Reference to a time zone
-#[derive(Debug, Copy, Clone, Eq, PartialEq)]
-pub(crate) struct TimeZoneRef<'a> {
-  /// List of transitions
-  transitions:      &'a [Transition],
-  /// List of local time types (cannot be empty)
-  local_time_types: &'a [LocalTimeType],
-  /// List of leap seconds
-  leap_seconds:     &'a [LeapSecond],
-  /// Extra transition rule applicable after the last transition
-  extra_rule:       &'a Option<TransitionRule>,
-}
-
-impl<'a> TimeZoneRef<'a> {
-  /// Find the local time type associated to the time zone at the specified Unix time in seconds
-  pub(crate) fn find_local_time_type(&self, unix_time: i64) -> Result<&'a LocalTimeType, Error> {
-    let extra_rule = match self.transitions.last() {
-      None => match self.extra_rule {
-        Some(extra_rule) => extra_rule,
-        None => return Ok(&self.local_time_types[0]),
-      },
-      Some(last_transition) => {
-        let unix_leap_time = match self.unix_time_to_unix_leap_time(unix_time) {
-          Ok(unix_leap_time) => unix_leap_time,
-          Err(Error::OutOfRange(error)) => return Err(Error::FindLocalTimeType(error)),
-          Err(err) => return Err(err),
-        };
-
-        if unix_leap_time >= last_transition.unix_leap_time {
-          match self.extra_rule {
-            Some(extra_rule) => extra_rule,
-            None => {
-              // RFC 8536 3.2:
-              // "Local time for timestamps on or after the last transition is
-              // specified by the TZ string in the footer (Section 3.3) if present
-              // and nonempty; otherwise, it is unspecified."
-              //
-              // Older versions of macOS (1.12 and before?) have TZif file with a
-              // missing TZ string, and use the offset given by the last transition.
-              return Ok(&self.local_time_types[last_transition.local_time_type_index]);
-            }
-          }
-        } else {
-          let index = match self
-            .transitions
-            .binary_search_by_key(&unix_leap_time, Transition::unix_leap_time)
-          {
-            Ok(x) => x + 1,
-            Err(x) => x,
-          };
-
-          let local_time_type_index = if index > 0 {
-            self.transitions[index - 1].local_time_type_index
-          } else {
-            0
-          };
-          return Ok(&self.local_time_types[local_time_type_index]);
-        }
-      }
-    };
-
-    match extra_rule.find_local_time_type(unix_time) {
-      Ok(local_time_type) => Ok(local_time_type),
-      Err(Error::OutOfRange(error)) => Err(Error::FindLocalTimeType(error)),
-      err => err,
-    }
-  }
-
-  pub(crate) fn find_local_time_type_from_local(&self, local_time: NaiveDateTime) -> Result<crate::MappedLocalTime<LocalTimeType>, Error> {
-    // #TODO: this is wrong as we need 'local_time_to_local_leap_time ?
-    // but ... does the local time even include leap seconds ??
-    // let unix_leap_time = match self.unix_time_to_unix_leap_time(local_time) {
-    //     Ok(unix_leap_time) => unix_leap_time,
-    //     Err(Error::OutOfRange(error)) => return Err(Error::FindLocalTimeType(error)),
-    //     Err(err) => return Err(err),
-    // };
-    let local_leap_time = local_time.and_utc().timestamp();
-
-    // if we have at least one transition,
-    // we must check _all_ of them, in case of any Overlapping (MappedLocalTime::Ambiguous) or
-    // Skipping (MappedLocalTime::None) transitions
-    let offset_after_last = if !self.transitions.is_empty() {
-      let mut prev = self.local_time_types[0];
-
-      for transition in self.transitions {
-        let after_ltt = self.local_time_types[transition.local_time_type_index];
-
-        // the end and start here refers to where the time starts prior to the transition
-        // and where it ends up after. not the temporal relationship.
-        let transition_end = transition.unix_leap_time.saturating_add(i64::from(after_ltt.ut_offset));
-        let transition_start = transition.unix_leap_time.saturating_add(i64::from(prev.ut_offset));
-
-        match transition_start.cmp(&transition_end) {
-          Ordering::Greater => {
-            // backwards transition, eg from DST to regular
-            // this means a given local time could have one of two possible offsets
-            if local_leap_time < transition_end {
-              return Ok(crate::MappedLocalTime::Single(prev));
-            } else if local_leap_time >= transition_end && local_leap_time <= transition_start {
-              if prev.ut_offset < after_ltt.ut_offset {
-                return Ok(crate::MappedLocalTime::Ambiguous(prev, after_ltt));
-              } else {
-                return Ok(crate::MappedLocalTime::Ambiguous(after_ltt, prev));
-              }
-            }
-          }
-          Ordering::Equal => {
-            // should this ever happen? presumably we have to handle it anyway.
-            if local_leap_time < transition_start {
-              return Ok(crate::MappedLocalTime::Single(prev));
-            } else if local_leap_time == transition_end {
-              if prev.ut_offset < after_ltt.ut_offset {
-                return Ok(crate::MappedLocalTime::Ambiguous(prev, after_ltt));
-              } else {
-                return Ok(crate::MappedLocalTime::Ambiguous(after_ltt, prev));
-              }
-            }
-          }
-          Ordering::Less => {
-            // forwards transition, eg from regular to DST
-            // this means that times that are skipped are invalid local times
-            if local_leap_time <= transition_start {
-              return Ok(crate::MappedLocalTime::Single(prev));
-            } else if local_leap_time < transition_end {
-              return Ok(crate::MappedLocalTime::None);
-            } else if local_leap_time == transition_end {
-              return Ok(crate::MappedLocalTime::Single(after_ltt));
-            }
-          }
-        }
-
-        // try the next transition, we are fully after this one
-        prev = after_ltt;
-      }
-
-      prev
+  pub(in crate::offset::local) fn find_local_time_type(&self, unix_time: i64) -> Result<&LocalTimeType, ZoneError> {
+    let count = if self.transitions.is_empty() {
+      0
     } else {
-      self.local_time_types[0]
+      let corrected = self
+        .unix_time_to_unix_leap_time(unix_time)
+        .ok_or(ZoneError::FindLocalTimeType("out of range operation"))?;
+      self
+        .transitions
+        .partition_point(|transition| transition.unix_leap_time <= corrected)
     };
-
-    if let Some(extra_rule) = self.extra_rule {
-      match extra_rule.find_local_time_type_from_local(local_time) {
-        Ok(local_time_type) => Ok(local_time_type),
-        Err(Error::OutOfRange(error)) => Err(Error::FindLocalTimeType(error)),
-        err => err,
-      }
-    } else {
-      Ok(crate::MappedLocalTime::Single(offset_after_last))
+    if count == self.transitions.len()
+      && let Some(ref rule) = self.extra_rule
+    {
+      return rule.find_local_time_type(unix_time).map_err(ZoneError::during_lookup);
     }
+    // RFC 8536 §3.2 uses a nonempty footer from the final transition onward and leaves that
+    // interval unspecified without one. Keep the last recorded type in the latter case,
+    // matching the behavior of older macOS TZif files that omit the footer.
+    let latest = count.checked_sub(1).and_then(|index| self.transitions.get(index));
+    self.type_at(latest.map_or(0, |transition| transition.local_time_type_index))
+  }
+
+  /// Resolve an index into the table shared by the transition history and its default type.
+  fn type_at(&self, index: usize) -> Result<&LocalTimeType, ZoneError> {
+    self
+      .local_time_types
+      .get(index)
+      .ok_or(ZoneError::TimeZone("invalid local time type index"))
+  }
+
+  /// Invert the UTC lookup for each possible offset.
+  ///
+  /// Subtract a candidate offset from the wall time and resolve the resulting UTC instant. The
+  /// candidate is valid only if that instant actually uses the same offset. This reuses the UTC
+  /// lookup's leap corrections and footer rules. Checking every candidate also handles successive
+  /// transitions whose folds overlap. For two valid offsets, the larger offset yields the earlier
+  /// UTC instant because the offset is subtracted from the same wall time.
+  pub(in crate::offset::local) fn find_local_time_type_from_local(
+    &self,
+    local_time: NaiveDateTime,
+  ) -> Result<MappedLocalTime<LocalTimeType>, ZoneError> {
+    let wall = local_time.and_utc().timestamp();
+    let footer_types = self.extra_rule.iter().flat_map(TransitionRule::local_time_types);
+    let mut mapping: MappedLocalTime<LocalTimeType> = MappedLocalTime::None;
+    for candidate in self.local_time_types.iter().copied().chain(footer_types) {
+      // A supported calendar second and a signed 32-bit offset fit together in i64.
+      let instant = wall.saturating_sub(i64::from(candidate.ut_offset));
+      let active = *self.find_local_time_type(instant)?;
+      if active.ut_offset != candidate.ut_offset {
+        continue;
+      }
+      mapping = match mapping {
+        MappedLocalTime::None => MappedLocalTime::Single(active),
+        MappedLocalTime::Single(known) if known.ut_offset > active.ut_offset => MappedLocalTime::Ambiguous(known, active),
+        MappedLocalTime::Single(known) if known.ut_offset < active.ut_offset => MappedLocalTime::Ambiguous(active, known),
+        MappedLocalTime::Ambiguous(first, last) if active != first && active != last => {
+          let mut offsets = [first.offset(), last.offset(), active.offset()];
+          offsets.sort_unstable_by(|left, right| right.cmp(left));
+          return Err(ZoneError::OverlappingLocalTimes {
+            local: local_time,
+            offsets,
+          });
+        }
+        known @ (MappedLocalTime::Single(_) | MappedLocalTime::Ambiguous(..)) => known,
+      };
+    }
+    Ok(mapping)
   }
 
   /// Check time zone inputs
-  fn validate(&self) -> Result<(), Error> {
+  fn validate(&self) -> Result<(), ZoneError> {
     // Check local time types
-    let local_time_types_size = self.local_time_types.len();
-    if local_time_types_size == 0 {
-      return Err(Error::TimeZone("list of local time types must not be empty"));
+    if self.local_time_types.is_empty() {
+      return Err(ZoneError::TimeZone("list of local time types must not be empty"));
     }
 
     // Check transitions
-    let mut i_transition = 0;
-    while i_transition < self.transitions.len() {
-      if self.transitions[i_transition].local_time_type_index >= local_time_types_size {
-        return Err(Error::TimeZone("invalid local time type index"));
+    let mut transitions = self.transitions.iter().peekable();
+    while let Some(current) = transitions.next() {
+      if current.local_time_type_index >= self.local_time_types.len() {
+        return Err(ZoneError::TimeZone("invalid local time type index"));
       }
 
-      if i_transition + 1 < self.transitions.len()
-        && self.transitions[i_transition].unix_leap_time >= self.transitions[i_transition + 1].unix_leap_time
+      if transitions
+        .peek()
+        .is_some_and(|next| current.unix_leap_time >= next.unix_leap_time)
       {
-        return Err(Error::TimeZone("invalid transition"));
+        return Err(ZoneError::TimeZone("invalid transition"));
       }
-
-      i_transition += 1;
     }
 
     // Check leap seconds
-    if !(self.leap_seconds.is_empty() || self.leap_seconds[0].unix_leap_time >= 0 && self.leap_seconds[0].correction.saturating_abs() == 1)
+    if self
+      .leap_seconds
+      .first()
+      .is_some_and(|first| first.unix_leap_time < 0 || first.correction.unsigned_abs() != 1)
     {
-      return Err(Error::TimeZone("invalid leap second"));
+      return Err(ZoneError::TimeZone("invalid leap second"));
     }
 
     let min_interval = SECONDS_PER_28_DAYS - 1;
 
-    let mut i_leap_second = 0;
-    while i_leap_second < self.leap_seconds.len() {
-      if i_leap_second + 1 < self.leap_seconds.len() {
-        let x0 = &self.leap_seconds[i_leap_second];
-        let x1 = &self.leap_seconds[i_leap_second + 1];
-
-        let diff_unix_leap_time = x1.unix_leap_time.saturating_sub(x0.unix_leap_time);
-        let abs_diff_correction = x1.correction.saturating_sub(x0.correction).saturating_abs();
-
-        if !(diff_unix_leap_time >= min_interval && abs_diff_correction == 1) {
-          return Err(Error::TimeZone("invalid leap second"));
-        }
+    for &[first, second] in self.leap_seconds.array_windows() {
+      if second.unix_leap_time.saturating_sub(first.unix_leap_time) < min_interval || second.correction.abs_diff(first.correction) != 1 {
+        return Err(ZoneError::TimeZone("invalid leap second"));
       }
-      i_leap_second += 1;
     }
 
     // Check extra rule
-    let (extra_rule, last_transition) = match (&self.extra_rule, self.transitions.last()) {
-      (Some(rule), Some(trans)) => (rule, trans),
-      _ => return Ok(()),
+    let Some((extra_rule, last_transition)) = self.extra_rule.as_ref().zip(self.transitions.last()) else {
+      return Ok(());
     };
-
-    let last_local_time_type = &self.local_time_types[last_transition.local_time_type_index];
-    let unix_time = match self.unix_leap_time_to_unix_time(last_transition.unix_leap_time) {
-      Ok(unix_time) => unix_time,
-      Err(Error::OutOfRange(error)) => return Err(Error::TimeZone(error)),
-      Err(err) => return Err(err),
-    };
+    let last_local_time_type = self.type_at(last_transition.local_time_type_index)?;
+    let unix_time = self
+      .unix_leap_time_to_unix_time(last_transition.unix_leap_time)
+      .ok_or(ZoneError::TimeZone("out of range operation"))?;
 
     let rule_local_time_type = match extra_rule.find_local_time_type(unix_time) {
       Ok(rule_local_time_type) => rule_local_time_type,
-      Err(Error::OutOfRange(error)) => return Err(Error::TimeZone(error)),
+      Err(ZoneError::OutOfRange(error)) => return Err(ZoneError::TimeZone(error)),
       Err(err) => return Err(err),
     };
 
-    let check = last_local_time_type.ut_offset == rule_local_time_type.ut_offset
-      && last_local_time_type.is_dst == rule_local_time_type.is_dst
-      && match (&last_local_time_type.name, &rule_local_time_type.name) {
-        (Some(x), Some(y)) => x.equal(y),
-        (None, None) => true,
-        _ => false,
-      };
-
-    if !check {
-      return Err(Error::TimeZone("extra transition rule is inconsistent with the last transition"));
+    if last_local_time_type != rule_local_time_type {
+      return Err(ZoneError::TimeZone(
+        "extra transition rule is inconsistent with the last transition",
+      ));
     }
 
     Ok(())
   }
 
   /// Convert Unix time to Unix leap time, from the list of leap seconds in a time zone
-  const fn unix_time_to_unix_leap_time(&self, unix_time: i64) -> Result<i64, Error> {
-    let mut unix_leap_time = unix_time;
-
-    let mut i = 0;
-    while i < self.leap_seconds.len() {
-      let leap_second = &self.leap_seconds[i];
-
-      if unix_leap_time < leap_second.unix_leap_time {
+  fn unix_time_to_unix_leap_time(&self, unix_time: i64) -> Option<i64> {
+    let mut corrected = unix_time;
+    for leap in &self.leap_seconds {
+      if corrected < leap.unix_leap_time {
         break;
       }
-
-      unix_leap_time = match unix_time.checked_add(leap_second.correction as i64) {
-        Some(unix_leap_time) => unix_leap_time,
-        None => return Err(Error::OutOfRange("out of range operation")),
-      };
-
-      i += 1;
+      corrected = unix_time.checked_add(i64::from(leap.correction))?;
     }
-
-    Ok(unix_leap_time)
+    Some(corrected)
   }
 
   /// Convert Unix leap time to Unix time, from the list of leap seconds in a time zone
-  fn unix_leap_time_to_unix_time(&self, unix_leap_time: i64) -> Result<i64, Error> {
+  fn unix_leap_time_to_unix_time(&self, unix_leap_time: i64) -> Option<i64> {
     if unix_leap_time == i64::MIN {
-      return Err(Error::OutOfRange("out of range operation"));
+      return None;
     }
-
-    let index = match self
-      .leap_seconds
-      .binary_search_by_key(&(unix_leap_time - 1), LeapSecond::unix_leap_time)
-    {
-      Ok(x) => x + 1,
-      Err(x) => x,
-    };
-
-    let correction = if index > 0 {
-      self.leap_seconds[index - 1].correction
-    } else {
-      0
-    };
-
-    match unix_leap_time.checked_sub(correction as i64) {
-      Some(unix_time) => Ok(unix_time),
-      None => Err(Error::OutOfRange("out of range operation")),
-    }
+    let earlier = self.leap_seconds.partition_point(|leap| leap.unix_leap_time < unix_leap_time);
+    let correction = earlier
+      .checked_sub(1)
+      .and_then(|index| self.leap_seconds.get(index))
+      .map_or(0, |leap| leap.correction);
+    unix_leap_time.checked_sub(i64::from(correction))
   }
-
-  /// The UTC time zone
-  const UTC: TimeZoneRef<'static> = TimeZoneRef {
-    transitions:      &[],
-    local_time_types: &[LocalTimeType::UTC],
-    leap_seconds:     &[],
-    extra_rule:       &None,
-  };
 }
 
-/// Transition of a TZif file
+/// Transition of a `TZif` file
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub(super) struct Transition {
   /// Unix leap time
@@ -464,21 +275,20 @@ pub(super) struct Transition {
 }
 
 impl Transition {
-  /// Construct a TZif file transition
+  /// Construct a `TZif` file transition
+  #[allow(
+    clippy::single_call_fn,
+    reason = "lets the TZif reader construct transition records while keeping the stored fields private to timezone lookup"
+  )]
   pub(super) const fn new(unix_leap_time: i64, local_time_type_index: usize) -> Self {
     Self {
       unix_leap_time,
       local_time_type_index,
     }
   }
-
-  /// Returns Unix leap time
-  const fn unix_leap_time(&self) -> i64 {
-    self.unix_leap_time
-  }
 }
 
-/// Leap second of a TZif file
+/// Leap second of a `TZif` file
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub(super) struct LeapSecond {
   /// Unix leap time
@@ -488,25 +298,24 @@ pub(super) struct LeapSecond {
 }
 
 impl LeapSecond {
-  /// Construct a TZif file leap second
+  /// Construct a `TZif` file leap second
+  #[allow(
+    clippy::single_call_fn,
+    reason = "lets the TZif reader construct leap-second records while keeping time correction fields private to timezone lookup"
+  )]
   pub(super) const fn new(unix_leap_time: i64, correction: i32) -> Self {
     Self {
       unix_leap_time,
       correction,
     }
   }
-
-  /// Returns Unix leap time
-  const fn unix_leap_time(&self) -> i64 {
-    self.unix_leap_time
-  }
 }
 
 /// ASCII-encoded fixed-capacity string, used for storing time zone names
 #[derive(Copy, Clone, Eq, PartialEq)]
 struct TimeZoneName {
-  /// Length-prefixed string buffer
-  bytes: [u8; 32],
+  /// Designation padded with spaces, which the input alphabet excludes.
+  bytes: [u8; 31],
 }
 
 impl TimeZoneName {
@@ -519,30 +328,24 @@ impl TimeZoneName {
   ///
   /// That is a *should*, not a *must*: `zic` and glibc accept longer
   /// designations and a slightly wider character set (notably `_`). Rejecting
-  /// an over-long designation would fail the whole TZif parse and make `Local`
+  /// an over-long designation would fail the whole `TZif` parse and make `Local`
   /// fall back to UTC, so we keep the offset and simply truncate the name to
   /// the 31-byte buffer, and additionally allow `_`.
-  fn new(input: &[u8]) -> Result<Self, Error> {
-    // Truncate over-long designations rather than failing the parse.
-    let len = input.len().min(31);
-
-    if len < 3 {
-      return Err(Error::LocalTimeType("time zone name must have at least 3 characters"));
+  #[allow(
+    clippy::single_call_fn,
+    reason = "owns the compatibility and truncation rules for the fixed-capacity timezone name representation"
+  )]
+  fn new(input: &[u8]) -> Result<Self, ZoneError> {
+    if input.len() < 3 {
+      return Err(ZoneError::LocalTimeType("time zone name must have at least 3 characters"));
     }
 
-    let mut bytes = [0; 32];
-    bytes[0] = len as u8;
-
-    let mut i = 0;
-    while i < len {
-      let b = input[i];
-      match b {
-        b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z' | b'+' | b'-' | b'_' => {}
-        _ => return Err(Error::LocalTimeType("invalid characters in time zone name")),
+    let mut bytes = [b' '; 31];
+    for (slot, &byte) in bytes.iter_mut().zip(input) {
+      if !byte.is_ascii_alphanumeric() && !matches!(byte, b'+' | b'-' | b'_') {
+        return Err(ZoneError::LocalTimeType("invalid characters in time zone name"));
       }
-
-      bytes[i + 1] = b;
-      i += 1;
+      *slot = byte;
     }
 
     Ok(Self {
@@ -551,33 +354,20 @@ impl TimeZoneName {
   }
 
   /// Returns time zone name as a byte slice
-  fn as_bytes(&self) -> &[u8] {
-    let len = self.bytes[0] as usize;
-    &self.bytes[1..=len]
-  }
-
-  /// Check if two time zone names are equal
-  fn equal(&self, other: &Self) -> bool {
-    self.bytes == other.bytes
-  }
-}
-
-impl AsRef<str> for TimeZoneName {
-  fn as_ref(&self) -> &str {
-    // SAFETY: ASCII is valid UTF-8
-    unsafe { str::from_utf8_unchecked(self.as_bytes()) }
+  const fn as_bytes(&self) -> &[u8] {
+    self.bytes.trim_ascii_end()
   }
 }
 
 impl fmt::Debug for TimeZoneName {
-  fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-    self.as_ref().fmt(f)
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    write!(f, "\"{}\"", self.as_bytes().escape_ascii())
   }
 }
 
 /// Local time type associated to a time zone
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
-pub(crate) struct LocalTimeType {
+pub(in crate::offset::local) struct LocalTimeType {
   /// Offset from UTC in seconds
   pub(super) ut_offset: i32,
   /// Daylight Saving Time indicator
@@ -588,39 +378,15 @@ pub(crate) struct LocalTimeType {
 
 impl LocalTimeType {
   /// Construct a local time type
-  pub(super) fn new(ut_offset: i32, is_dst: bool, name: Option<&[u8]>) -> Result<Self, Error> {
+  pub(super) fn new(ut_offset: i32, is_dst: bool, name: Option<&[u8]>) -> Result<Self, ZoneError> {
     if ut_offset == i32::MIN {
-      return Err(Error::LocalTimeType("invalid UTC offset"));
+      return Err(ZoneError::LocalTimeType("invalid UTC offset"));
     }
-
-    let name = match name {
-      Some(name) => TimeZoneName::new(name)?,
-      None => {
-        return Ok(Self {
-          ut_offset,
-          is_dst,
-          name: None,
-        });
-      }
-    };
 
     Ok(Self {
       ut_offset,
       is_dst,
-      name: Some(name),
-    })
-  }
-
-  /// Construct a local time type with the specified UTC offset in seconds
-  pub(super) const fn with_offset(ut_offset: i32) -> Result<Self, Error> {
-    if ut_offset == i32::MIN {
-      return Err(Error::LocalTimeType("invalid UTC offset"));
-    }
-
-    Ok(Self {
-      ut_offset,
-      is_dst: false,
-      name: None,
+      name: name.map(TimeZoneName::new).transpose()?,
     })
   }
 
@@ -629,55 +395,56 @@ impl LocalTimeType {
     self.ut_offset
   }
 
-  /// Returns daylight saving time indicator
-  pub(super) const fn is_dst(&self) -> bool {
-    self.is_dst
-  }
-
-  pub(super) const UTC: LocalTimeType = Self {
+  /// Zero local offset used by the UTC timezone.
+  pub(super) const UTC: Self = Self {
     ut_offset: 0,
     is_dst:    false,
     name:      None,
   };
 }
 
-/// Open the TZif file corresponding to a TZ string
-fn find_tz_file(path: impl AsRef<Path>) -> Result<File, Error> {
-  // Don't check system timezone directories on non-UNIX platforms
-  #[cfg(not(unix))]
-  return Ok(File::open(path)?);
-
-  #[cfg(unix)]
-  {
-    let path = path.as_ref();
-    if path.is_absolute() {
-      return Ok(File::open(path)?);
-    }
-
-    for folder in &ZONE_INFO_DIRECTORIES {
-      if let Ok(file) = File::open(PathBuf::from(folder).join(path)) {
-        return Ok(file);
-      }
-    }
-
-    Err(Error::Io(io::ErrorKind::NotFound.into()))
-  }
+/// A missing component permits another timezone directory or an inline POSIX rule.
+fn missing_path(error: &io::Error) -> bool {
+  matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory)
 }
 
-// Possible system timezone directories
+/// Read the first available timezone file, retaining an I/O failure if no candidate succeeds.
+#[allow(
+  clippy::single_call_fn,
+  reason = "retains meaningful directory lookup errors and keeps that search policy separate from inline TZ parsing"
+)]
+fn read_tz_file(path: &Path) -> io::Result<Vec<u8>> {
+  #[cfg(unix)]
+  if path.is_relative() {
+    let mut failure = None;
+    for folder in ZONE_INFO_DIRECTORIES {
+      match fs::read(Path::new(folder).join(path)) {
+        Ok(bytes) => return Ok(bytes),
+        Err(error) if failure.is_none() && !missing_path(&error) => failure = Some(error),
+        Err(_) => {}
+      }
+    }
+    return Err(failure.unwrap_or_else(|| io::ErrorKind::NotFound.into()));
+  }
+  fs::read(path)
+}
+
+/// System directories searched for named `TZif` files.
 #[cfg(unix)]
 const ZONE_INFO_DIRECTORIES: [&str; 4] = [
   "/usr/share/zoneinfo", "/share/zoneinfo", "/etc/zoneinfo", "/usr/share/lib/zoneinfo",
 ];
 
-/// Number of seconds in one week
-pub(crate) const SECONDS_PER_WEEK: i64 = SECONDS_PER_DAY * DAYS_PER_WEEK;
 /// Number of seconds in 28 days
 const SECONDS_PER_28_DAYS: i64 = SECONDS_PER_DAY * 28;
 
 #[cfg(test)]
 mod tests {
-  use super::super::Error;
+  use std::env;
+  use std::fs;
+  use std::io;
+
+  use super::super::ZoneError;
   use super::LeapSecond;
   use super::LocalTimeType;
   use super::TimeZone;
@@ -685,338 +452,592 @@ mod tests {
   use super::Transition;
   use super::TransitionRule;
 
+  /// A timezone operation with its original rule, lookup, or validation failure.
+  type ZoneResult<Value> = Result<Value, ZoneError>;
+
+  /// A wall-clock second, its expected offsets in UTC order, and its actual lookup.
+  type WallReading = (
+    i64,
+    crate::MappedLocalTime<i32>,
+    Option<Result<crate::MappedLocalTime<LocalTimeType>, ZoneError>>,
+  );
+
+  /// Transition table construction and its observed gap and fold boundaries.
+  type WallCases = (ZoneResult<TimeZone>, Vec<WallReading>);
+
   #[test]
-  fn test_no_dst() -> Result<(), Error> {
-    let tz_string = b"HST10";
-    let transition_rule = TransitionRule::from_tz_string(tz_string, false)?;
-    assert_eq!(transition_rule, LocalTimeType::new(-36000, false, Some(b"HST"))?.into());
-    Ok(())
+  fn wall_times_respect_both_edges_of_gaps_and_folds() -> crate::PredicateTest<Vec<WallCases>> {
+    use crate::LocalResult::Ambiguous;
+    use crate::LocalResult::None as Gap;
+    use crate::LocalResult::Single;
+
+    let table = |correction: i64, leaps| {
+      let summer = LocalTimeType::new(3600, true, Some(b"DST"))?;
+      TimeZone::new(
+        vec![
+          Transition::new(86_400_i64.saturating_add(correction), 1),
+          Transition::new(259_200_i64.saturating_add(correction), 0),
+        ],
+        vec![LocalTimeType::UTC, summer],
+        leaps,
+        None,
+      )
+    };
+    // The POSIX rule changes at the same two UTC instants as the historical tables.
+    let zones = [
+      table(0, vec![]),
+      table(1, vec![LeapSecond::new(0, 1)]),
+      TimeZone::from_posix_tz("STD0DST-1,1/0,3/1"),
+    ];
+    let observations = zones
+      .into_iter()
+      .map(|zone| {
+        let samples = [
+          (86_399, Single(0)),
+          (86_400, Gap),
+          (89_999, Gap),
+          (90_000, Single(3600)),
+          (259_199, Single(3600)),
+          (259_200, Ambiguous(3600, 0)),
+          (262_799, Ambiguous(3600, 0)),
+          (262_800, Single(0)),
+        ];
+        let readings = samples
+          .into_iter()
+          .map(|(second, expected)| {
+            let wall = crate::DateTime::from_timestamp_secs(second);
+            let offsets = wall
+              .zip(zone.as_ref().ok())
+              .map(|(clock, rules)| rules.find_local_time_type_from_local(clock.naive_utc()));
+            (second, expected, offsets)
+          })
+          .collect();
+        (zone, readings)
+      })
+      .collect();
+    let agrees = |&(_, expected, ref lookup): &WallReading| {
+      let Some(Ok(ref result)) = *lookup else { return false };
+      result.map(|kind| kind.offset()) == expected
+    };
+    strict_test_support::ensure_that(
+      observations,
+      "local offsets map back to real UTC instants, earliest first",
+      |rows: &Vec<WallCases>| rows.iter().all(|sample| sample.0.is_ok() && sample.1.iter().all(agrees)),
+    )
+    .map(drop)
+    .map_err(Box::new)
+  }
+
+  /// A decoded POSIX zone and the independently constructed fixed local time type.
+  type FixedRuleCase = (ZoneResult<TransitionRule>, ZoneResult<LocalTimeType>);
+
+  #[test]
+  fn test_no_dst() -> crate::PredicateTest<FixedRuleCase> {
+    let rule = TransitionRule::from_tz_string(b"HST10", false);
+    let expected = LocalTimeType::new(-36_000, false, Some(b"HST"));
+    strict_test_support::ensure_that(
+      (rule, expected),
+      "HST10 is a fixed offset ten hours west of UTC",
+      |readings| matches!(readings,(Ok(TransitionRule::Fixed(actual)),Ok(wanted)) if actual == wanted),
+    )
+    .map(drop)
+    .map_err(Box::new)
+  }
+
+  /// Result of mapping one local calendar reading to its active local time types.
+  type LocalMapping = ZoneResult<crate::MappedLocalTime<LocalTimeType>>;
+
+  /// The renamed local time type and the result of resolving the first wall time under it.
+  type RenamedZone = (LocalTimeType, LocalMapping);
+
+  #[test]
+  fn name_changes_without_a_clock_shift_are_unique() -> crate::PredicateTest<ZoneResult<RenamedZone>> {
+    let observed = (|| {
+      let renamed = LocalTimeType::new(0, false, Some(b"NEW"))?;
+      let zone = TimeZone::new(vec![Transition::new(0, 1)], vec![LocalTimeType::UTC, renamed], vec![], None)?;
+      Ok((
+        renamed,
+        zone.find_local_time_type_from_local(crate::DateTime::UNIX_EPOCH.naive_utc()),
+      ))
+    })();
+    strict_test_support::ensure_that(
+      observed,
+      "the single instant uses the designation in force at the transition",
+      |result| matches!(result, Ok((expected, Ok(crate::MappedLocalTime::Single(active)))) if active == expected),
+    )
+    .map(drop)
+    .map_err(Box::new)
   }
 
   #[test]
-  fn test_error() -> Result<(), Error> {
-    assert!(matches!(
-      TransitionRule::from_tz_string(b"IST-1GMT0", false),
-      Err(Error::UnsupportedTzString(_))
-    ));
-    assert!(matches!(
-      TransitionRule::from_tz_string(b"EET-2EEST", false),
-      Err(Error::UnsupportedTzString(_))
-    ));
-
-    Ok(())
+  fn reports_three_distinct_matches_in_overlapping_folds() -> crate::PredicateTest<ZoneResult<Option<LocalMapping>>> {
+    let observed = (|| {
+      let offsets = vec![
+        LocalTimeType::new(7200, false, None)?,
+        LocalTimeType::new(3600, false, None)?,
+        LocalTimeType::UTC,
+      ];
+      let zone = TimeZone::new(vec![Transition::new(0, 1), Transition::new(1800, 2)], offsets, vec![], None)?;
+      Ok(crate::DateTime::from_timestamp_secs(4500).map(|clock| zone.find_local_time_type_from_local(clock.naive_utc())))
+    })();
+    strict_test_support::ensure_that(observed, "all three real candidate offsets accompany the overlapping-fold failure", |result| {
+      matches!(result, Ok(Some(Err(ZoneError::OverlappingLocalTimes { local, offsets }))) if local.and_utc().timestamp() == 4500 && *offsets == [7200, 3600, 0])
+    }).map(drop).map_err(Box::new)
   }
 
   #[test]
-  fn test_v1_file_with_leap_seconds() -> Result<(), Error> {
+  fn test_error() -> crate::PredicateTest<[Result<TransitionRule, ZoneError>; 2]> {
+    let rules = [b"IST-1GMT0".as_slice(), b"EET-2EEST".as_slice()].map(|source| TransitionRule::from_tz_string(source, false));
+    strict_test_support::ensure_that(rules, "a daylight designation without transitions is unsupported", |samples| {
+      samples
+        .iter()
+        .all(|rule| matches!(rule, Err(ZoneError::UnsupportedTzString(_))))
+    })
+    .map(drop)
+    .map_err(Box::new)
+  }
+
+  /// UTC leap-second table encoded in the reference `TZif` file.
+  fn recorded_leaps() -> Vec<LeapSecond> {
+    [
+      78_796_800, 94_694_401, 126_230_402, 157_766_403, 189_302_404, 220_924_805, 252_460_806, 283_996_807, 315_532_808, 362_793_609,
+      394_329_610, 425_865_611, 489_024_012, 567_993_613, 631_152_014, 662_688_015, 709_948_816, 741_484_817, 773_020_818, 820_454_419,
+      867_715_220, 915_148_821, 1_136_073_622, 1_230_768_023, 1_341_100_824, 1_435_708_825, 1_483_228_826,
+    ]
+    .into_iter()
+    .zip(1_i32..)
+    .map(|(instant, correction)| LeapSecond::new(instant, correction))
+    .collect()
+  }
+
+  /// Requested Unix timestamp, expected local time type, and actual lookup.
+  type FixtureSample = (i64, ZoneResult<LocalTimeType>, Option<ZoneResult<LocalTimeType>>);
+
+  /// Decoded binary rules and the independently expected records and UTC samples.
+  #[derive(Debug)]
+  struct ZoneFixture {
+    /// Rules obtained from the fixture bytes.
+    decoded:  Result<TimeZone, ZoneError>,
+    /// Expected table, names, leap seconds and POSIX footer.
+    expected: Result<TimeZone, ZoneError>,
+    /// Requested Unix timestamps, expected local types and actual lookups.
+    samples:  Vec<FixtureSample>,
+  }
+  /// All rule and lookup evidence at a binary fixture mismatch.
+  type ZoneFixtureError = Box<strict_test_support::PredicateFailure<ZoneFixture>>;
+
+  /// Compare the decoded records and offset at each requested instant.
+  fn check_zone_fixture(
+    bytes: &[u8],
+    expected: Result<TimeZone, ZoneError>,
+    probes: impl IntoIterator<Item = (i64, Result<LocalTimeType, ZoneError>)>,
+  ) -> Result<ZoneFixture, ZoneFixtureError> {
+    let decoded = TimeZone::from_tz_data(bytes);
+    let samples = probes
+      .into_iter()
+      .map(|(instant, kind)| {
+        (
+          instant,
+          kind,
+          decoded.as_ref().ok().map(|rules| rules.find_local_time_type(instant).copied()),
+        )
+      })
+      .collect();
+    strict_test_support::ensure_that(
+      ZoneFixture {
+        decoded,
+        expected,
+        samples,
+      },
+      "TZif records and UTC lookups agree with the reference zone",
+      |fixture| {
+        matches!((fixture.decoded.as_ref(), fixture.expected.as_ref()), (Ok(actual), Ok(reference)) if actual == reference)
+          && fixture
+            .samples
+            .iter()
+            .all(|sample| {
+              matches!((sample.1.as_ref(), sample.2.as_ref().map(Result::as_ref)), (Ok(reference), Some(Ok(observed))) if reference == observed)
+            })
+      },
+    )
+    .map_err(Box::new)
+  }
+
+  #[test]
+  fn test_v1_file_with_leap_seconds() -> Result<(), ZoneFixtureError> {
     let bytes = b"TZif\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x01\0\0\0\x01\0\0\0\x1b\0\0\0\0\0\0\0\x01\0\0\0\x04\0\0\0\0\0\0UTC\0\x04\xb2\x58\0\0\0\0\x01\x05\xa4\xec\x01\0\0\0\x02\x07\x86\x1f\x82\0\0\0\x03\x09\x67\x53\x03\0\0\0\x04\x0b\x48\x86\x84\0\0\0\x05\x0d\x2b\x0b\x85\0\0\0\x06\x0f\x0c\x3f\x06\0\0\0\x07\x10\xed\x72\x87\0\0\0\x08\x12\xce\xa6\x08\0\0\0\x09\x15\x9f\xca\x89\0\0\0\x0a\x17\x80\xfe\x0a\0\0\0\x0b\x19\x62\x31\x8b\0\0\0\x0c\x1d\x25\xea\x0c\0\0\0\x0d\x21\xda\xe5\x0d\0\0\0\x0e\x25\x9e\x9d\x8e\0\0\0\x0f\x27\x7f\xd1\x0f\0\0\0\x10\x2a\x50\xf5\x90\0\0\0\x11\x2c\x32\x29\x11\0\0\0\x12\x2e\x13\x5c\x92\0\0\0\x13\x30\xe7\x24\x13\0\0\0\x14\x33\xb8\x48\x94\0\0\0\x15\x36\x8c\x10\x15\0\0\0\x16\x43\xb7\x1b\x96\0\0\0\x17\x49\x5c\x07\x97\0\0\0\x18\x4f\xef\x93\x18\0\0\0\x19\x55\x93\x2d\x99\0\0\0\x1a\x58\x68\x46\x9a\0\0\0\x1b\0\0";
-
-    let time_zone = TimeZone::from_tz_data(bytes)?;
-
-    let time_zone_result = TimeZone::new(
-      Vec::new(),
-      vec![LocalTimeType::new(0, false, Some(b"UTC"))?],
-      vec![
-        LeapSecond::new(78796800, 1),
-        LeapSecond::new(94694401, 2),
-        LeapSecond::new(126230402, 3),
-        LeapSecond::new(157766403, 4),
-        LeapSecond::new(189302404, 5),
-        LeapSecond::new(220924805, 6),
-        LeapSecond::new(252460806, 7),
-        LeapSecond::new(283996807, 8),
-        LeapSecond::new(315532808, 9),
-        LeapSecond::new(362793609, 10),
-        LeapSecond::new(394329610, 11),
-        LeapSecond::new(425865611, 12),
-        LeapSecond::new(489024012, 13),
-        LeapSecond::new(567993613, 14),
-        LeapSecond::new(631152014, 15),
-        LeapSecond::new(662688015, 16),
-        LeapSecond::new(709948816, 17),
-        LeapSecond::new(741484817, 18),
-        LeapSecond::new(773020818, 19),
-        LeapSecond::new(820454419, 20),
-        LeapSecond::new(867715220, 21),
-        LeapSecond::new(915148821, 22),
-        LeapSecond::new(1136073622, 23),
-        LeapSecond::new(1230768023, 24),
-        LeapSecond::new(1341100824, 25),
-        LeapSecond::new(1435708825, 26),
-        LeapSecond::new(1483228826, 27),
-      ],
-      None,
-    )?;
-
-    assert_eq!(time_zone, time_zone_result);
-
-    Ok(())
+    let expected = (|| {
+      TimeZone::new(
+        Vec::new(),
+        vec![LocalTimeType::new(0, false, Some(b"UTC"))?],
+        recorded_leaps(),
+        None,
+      )
+    })();
+    check_zone_fixture(bytes, expected, []).map(drop)
   }
 
   #[test]
-  fn test_v2_file() -> Result<(), Error> {
+  fn test_v2_file() -> Result<(), ZoneFixtureError> {
     let bytes = b"TZif2\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x06\0\0\0\x06\0\0\0\0\0\0\0\x07\0\0\0\x06\0\0\0\x14\x80\0\0\0\xbb\x05\x43\x48\xbb\x21\x71\x58\xcb\x89\x3d\xc8\xd2\x23\xf4\x70\xd2\x61\x49\x38\xd5\x8d\x73\x48\x01\x02\x01\x03\x04\x01\x05\xff\xff\x6c\x02\0\0\xff\xff\x6c\x58\0\x04\xff\xff\x7a\x68\x01\x08\xff\xff\x7a\x68\x01\x0c\xff\xff\x7a\x68\x01\x10\xff\xff\x73\x60\0\x04LMT\0HST\0HDT\0HWT\0HPT\0\0\0\0\0\x01\0\0\0\0\0\x01\0TZif2\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x06\0\0\0\x06\0\0\0\0\0\0\0\x07\0\0\0\x06\0\0\0\x14\xff\xff\xff\xff\x74\xe0\x70\xbe\xff\xff\xff\xff\xbb\x05\x43\x48\xff\xff\xff\xff\xbb\x21\x71\x58\xff\xff\xff\xff\xcb\x89\x3d\xc8\xff\xff\xff\xff\xd2\x23\xf4\x70\xff\xff\xff\xff\xd2\x61\x49\x38\xff\xff\xff\xff\xd5\x8d\x73\x48\x01\x02\x01\x03\x04\x01\x05\xff\xff\x6c\x02\0\0\xff\xff\x6c\x58\0\x04\xff\xff\x7a\x68\x01\x08\xff\xff\x7a\x68\x01\x0c\xff\xff\x7a\x68\x01\x10\xff\xff\x73\x60\0\x04LMT\0HST\0HDT\0HWT\0HPT\0\0\0\0\0\x01\0\0\0\0\0\x01\0\x0aHST10\x0a";
-
-    let time_zone = TimeZone::from_tz_data(bytes)?;
-
-    let time_zone_result = TimeZone::new(
-      vec![
-        Transition::new(-2334101314, 1),
-        Transition::new(-1157283000, 2),
-        Transition::new(-1155436200, 1),
-        Transition::new(-880198200, 3),
-        Transition::new(-769395600, 4),
-        Transition::new(-765376200, 1),
-        Transition::new(-712150200, 5),
-      ],
-      vec![
-        LocalTimeType::new(-37886, false, Some(b"LMT"))?,
-        LocalTimeType::new(-37800, false, Some(b"HST"))?,
-        LocalTimeType::new(-34200, true, Some(b"HDT"))?,
-        LocalTimeType::new(-34200, true, Some(b"HWT"))?,
-        LocalTimeType::new(-34200, true, Some(b"HPT"))?,
-        LocalTimeType::new(-36000, false, Some(b"HST"))?,
-      ],
-      Vec::new(),
-      Some(TransitionRule::from(LocalTimeType::new(-36000, false, Some(b"HST"))?)),
-    )?;
-
-    assert_eq!(time_zone, time_zone_result);
-
-    assert_eq!(
-      *time_zone.find_local_time_type(-1156939200)?,
-      LocalTimeType::new(-34200, true, Some(b"HDT"))?
-    );
-    assert_eq!(
-      *time_zone.find_local_time_type(1546300800)?,
-      LocalTimeType::new(-36000, false, Some(b"HST"))?
-    );
-
-    Ok(())
+    let expected = (|| {
+      TimeZone::new(
+        vec![
+          Transition::new(-2_334_101_314, 1),
+          Transition::new(-1_157_283_000, 2),
+          Transition::new(-1_155_436_200, 1),
+          Transition::new(-880_198_200, 3),
+          Transition::new(-769_395_600, 4),
+          Transition::new(-765_376_200, 1),
+          Transition::new(-712_150_200, 5),
+        ],
+        vec![
+          LocalTimeType::new(-37_886, false, Some(b"LMT"))?,
+          LocalTimeType::new(-37_800, false, Some(b"HST"))?,
+          LocalTimeType::new(-34_200, true, Some(b"HDT"))?,
+          LocalTimeType::new(-34_200, true, Some(b"HWT"))?,
+          LocalTimeType::new(-34_200, true, Some(b"HPT"))?,
+          LocalTimeType::new(-36_000, false, Some(b"HST"))?,
+        ],
+        Vec::new(),
+        Some(&TransitionRule::from(LocalTimeType::new(-36_000, false, Some(b"HST"))?)),
+      )
+    })();
+    check_zone_fixture(bytes, expected, [
+      (-1_156_939_200, LocalTimeType::new(-34_200, true, Some(b"HDT"))),
+      (1_546_300_800, LocalTimeType::new(-36_000, false, Some(b"HST"))),
+    ])
+    .map(drop)
   }
 
   #[test]
-  fn test_no_tz_string() -> Result<(), Error> {
-    // Guayaquil from macOS 10.11
+  fn test_no_tz_string() -> Result<(), ZoneFixtureError> {
+    // Guayaquil from macOS 10.11.
     let bytes = b"TZif\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x02\0\0\0\x02\0\0\0\0\0\0\0\x01\0\0\0\x02\0\0\0\x08\xb6\xa4B\x18\x01\xff\xff\xb6h\0\0\xff\xff\xb9\xb0\0\x04QMT\0ECT\0\0\0\0\0";
+    let expected = (|| {
+      TimeZone::new(
+        vec![Transition::new(-1_230_749_160, 1)],
+        vec![
+          LocalTimeType::new(-18_840, false, Some(b"QMT"))?,
+          LocalTimeType::new(-18_000, false, Some(b"ECT"))?,
+        ],
+        Vec::new(),
+        None,
+      )
+    })();
+    check_zone_fixture(bytes, expected, [
+      (-1_500_000_000, LocalTimeType::new(-18_840, false, Some(b"QMT"))),
+      (0, LocalTimeType::new(-18_000, false, Some(b"ECT"))),
+    ])
+    .map(drop)
+  }
 
-    let time_zone = TimeZone::from_tz_data(bytes)?;
-    dbg!(&time_zone);
+  /// Source designation, its expected retained bytes, and the actual parse outcome.
+  type NameReading = (&'static [u8], Option<&'static [u8]>, ZoneResult<TimeZoneName>);
 
-    let time_zone_result = TimeZone::new(
-      vec![Transition::new(-1230749160, 1)],
-      vec![
-        LocalTimeType::new(-18840, false, Some(b"QMT"))?,
-        LocalTimeType::new(-18000, false, Some(b"ECT"))?,
-      ],
-      Vec::new(),
-      None,
-    )?;
+  #[test]
+  fn test_tz_ascii_str() -> crate::PredicateTest<Vec<NameReading>> {
+    let names: &[&[u8]] = &[
+      b"CET", b"CHADT", b"abcdefg", b"UTC+02", b"-1230", b"12345678", b"Solar_Custom_Zone",
+    ];
+    let valid = names
+      .iter()
+      .map(|&name| (name, Some(name)))
+      .chain([([b'A'; 64].as_slice(), Some([b'A'; 31].as_slice()))]);
+    let invalid: &[&[u8]] = &[b"", b"A", b"AB", "\u{2212}0330".as_bytes(), b"\x00123", b"GMT\0\0\0"];
+    let readings = valid
+      .chain(invalid.iter().map(|&name| (name, None)))
+      .map(|(input, expected)| (input, expected, TimeZoneName::new(input)))
+      .collect();
+    strict_test_support::ensure_that(
+      readings,
+      "valid ASCII designations survive, long names truncate and invalid names are rejected",
+      |rows: &Vec<NameReading>| {
+        rows.iter().all(|&(_, wanted, ref actual)| match (wanted, actual.as_ref()) {
+          (Some(expected), Ok(name)) => expected == name.as_bytes(),
+          (None, Err(&ZoneError::LocalTimeType(_))) => true,
+          _ => false,
+        })
+      },
+    )
+    .map(drop)
+    .map_err(Box::new)
+  }
 
-    assert_eq!(time_zone, time_zone_result);
+  /// A UTC transition table and the native lookups immediately before and at its boundary.
+  type TransitionSamples = (
+    Result<TimeZone, ZoneError>,
+    [LocalTimeType; 2],
+    [Option<Result<LocalTimeType, ZoneError>>; 2],
+  );
 
-    assert_eq!(
-      *time_zone.find_local_time_type(-1500000000)?,
-      LocalTimeType::new(-18840, false, Some(b"QMT"))?
-    );
-    assert_eq!(
-      *time_zone.find_local_time_type(0)?,
-      LocalTimeType::new(-18000, false, Some(b"ECT"))?
-    );
+  /// Transition tables and the rejected table whose footer contradicts its records.
+  type TransitionCases = (Vec<TransitionSamples>, ZoneResult<TimeZone>);
 
-    Ok(())
+  #[test]
+  fn test_time_zone() -> crate::PredicateTest<ZoneResult<TransitionCases>> {
+    let observed = LocalTimeType::new(3600, false, None).map(|cet| {
+      let utc = LocalTimeType::UTC;
+      let fixed = TransitionRule::from(cet);
+      let tables = [
+        (TimeZone::new(vec![], vec![utc], vec![], None), [utc, utc]),
+        (TimeZone::new(vec![], vec![utc], vec![], Some(&fixed)), [cet, cet]),
+        (TimeZone::new(vec![Transition::new(0, 0)], vec![utc], vec![], None), [utc, utc]),
+        (
+          TimeZone::new(
+            vec![Transition::new(i64::from(i32::MIN), 0), Transition::new(0, 1)],
+            vec![utc, cet],
+            vec![],
+            Some(&fixed),
+          ),
+          [utc, cet],
+        ),
+      ];
+      let samples: Vec<TransitionSamples> = tables
+        .into_iter()
+        .map(|(zone, expected)| {
+          let offsets = [-1, 0].map(|stamp| zone.as_ref().ok().map(|rules| rules.find_local_time_type(stamp).copied()));
+          (zone, expected, offsets)
+        })
+        .collect();
+      (samples, TimeZone::new(vec![Transition::new(0, 0)], vec![utc], vec![], Some(&fixed)))
+    });
+    let matches_table = |&(ref zone, expected, ref offsets): &TransitionSamples| {
+      zone.is_ok()
+        && expected
+          .iter()
+          .zip(offsets)
+          .all(|(wanted, actual)| matches!(*actual, Some(Ok(ref kind)) if wanted == kind))
+    };
+    strict_test_support::ensure_that(
+      observed,
+      "table and footer cover their own UTC intervals and must agree at their boundary",
+      |result| {
+        let Ok((ref rows, Err(ZoneError::TimeZone(_)))) = *result else {
+          return false;
+        };
+        rows.iter().all(matches_table)
+      },
+    )
+    .map(drop)
+    .map_err(Box::new)
+  }
+
+  /// The TZ environment and the results of named and local rule resolution.
+  type EnvironmentZone = Result<(String, ZoneResult<TimeZone>, ZoneResult<TimeZone>), env::VarError>;
+
+  /// Configuration probes, including the native result when an optional system zone is missing.
+  #[derive(Debug)]
+  struct ZoneSettings {
+    /// System's named UTC zone, when installed.
+    named:       Result<TimeZone, ZoneError>,
+    /// Epoch lookup in that named zone.
+    named_epoch: Option<Result<LocalTimeType, ZoneError>>,
+    /// Offset selected by the empty setting.
+    empty:       Result<LocalTimeType, ZoneError>,
+    /// POSIX rule with a disallowed extended transition clock.
+    invalid:     Result<TimeZone, ZoneError>,
+    /// The actual TZ environment and both resolution paths.
+    environment: EnvironmentZone,
   }
 
   #[test]
-  fn test_tz_ascii_str() -> Result<(), Error> {
-    assert!(matches!(TimeZoneName::new(b""), Err(Error::LocalTimeType(_))));
-    assert!(matches!(TimeZoneName::new(b"A"), Err(Error::LocalTimeType(_))));
-    assert!(matches!(TimeZoneName::new(b"AB"), Err(Error::LocalTimeType(_))));
-    assert_eq!(TimeZoneName::new(b"CET")?.as_bytes(), b"CET");
-    assert_eq!(TimeZoneName::new(b"CHADT")?.as_bytes(), b"CHADT");
-    assert_eq!(TimeZoneName::new(b"abcdefg")?.as_bytes(), b"abcdefg");
-    assert_eq!(TimeZoneName::new(b"UTC+02")?.as_bytes(), b"UTC+02");
-    assert_eq!(TimeZoneName::new(b"-1230")?.as_bytes(), b"-1230");
-    assert!(matches!(TimeZoneName::new("−0330".as_bytes()), Err(Error::LocalTimeType(_)))); // MINUS SIGN (U+2212)
-    assert!(matches!(TimeZoneName::new(b"\x00123"), Err(Error::LocalTimeType(_))));
-    // Designations longer than the historical 6/7-char limit are accepted:
-    // `zic`/glibc allow them, and rejecting one fails the whole TZif file.
-    assert_eq!(TimeZoneName::new(b"12345678")?.as_bytes(), b"12345678");
-    // Custom designations containing `_` parse too (regression: a name like
-    // this previously made the entire zone fail to load, so `Local` fell
-    // back to UTC instead of the file's real offset).
-    assert_eq!(TimeZoneName::new(b"Solar_Custom_Zone")?.as_bytes(), b"Solar_Custom_Zone");
-    // Over-long designations are truncated to fit the buffer (keeping the
-    // offset) rather than failing the parse.
-    assert_eq!(TimeZoneName::new(&[b'A'; 64])?.as_bytes(), &[b'A'; 31]);
-    assert!(matches!(TimeZoneName::new(b"GMT\0\0\0"), Err(Error::LocalTimeType(_))));
-
-    Ok(())
+  fn test_time_zone_from_posix_tz() -> Result<(), Box<strict_test_support::PredicateFailure<ZoneSettings>>> {
+    let named = TimeZone::from_posix_tz("UTC");
+    let named_epoch = named.as_ref().ok().map(|zone| zone.find_local_time_type(0).copied());
+    let empty = TimeZone::from_posix_tz("").and_then(|zone| zone.find_local_time_type(0).copied());
+    let invalid = TimeZone::from_posix_tz("EST5EDT,0/0,J365/25");
+    let environment = env::var("TZ").map(|setting| {
+      let local = TimeZone::local(Some(&setting));
+      let direct = TimeZone::from_posix_tz(&setting);
+      (setting, local, direct)
+    });
+    strict_test_support::ensure_that(
+      ZoneSettings {
+        named,
+        named_epoch,
+        empty,
+        invalid,
+        environment,
+      },
+      "an explicit TZ setting overrides the default file and the empty rule selects UTC",
+      |settings| {
+        let utc = |kind: &LocalTimeType| kind.offset() == 0;
+        let resolves_named_utc = match (settings.named.as_ref(), settings.named_epoch.as_ref().map(Result::as_ref)) {
+          (Ok(_), Some(Ok(kind))) => utc(kind),
+          // The host may have no installed timezone files.
+          (Err(_), None) => true,
+          _ => false,
+        };
+        let env_matches = match settings.environment {
+          Ok((_, ref direct, ref local)) => matches!((direct.as_ref(), local.as_ref()), (Ok(first),Ok(second)) if first == second),
+          Err(_) => true,
+        };
+        resolves_named_utc && env_matches && settings.empty.as_ref().is_ok_and(utc) && settings.invalid.is_err()
+      },
+    )
+    .map(drop)
+    .map_err(Box::new)
   }
 
   #[test]
-  fn test_time_zone() -> Result<(), Error> {
-    let utc = LocalTimeType::UTC;
-    let cet = LocalTimeType::with_offset(3600)?;
+  fn explicit_zone_paths_keep_missing_file_and_invalid_format_errors_distinct()
+  -> crate::PredicateTest<io::Result<[ZoneResult<TimeZone>; 2]>> {
+    let observed = fs::canonicalize("tests/android/tzdata").map(|existing| {
+      let missing_child = existing.join("absent-zone");
+      [existing, missing_child].map(|path| TimeZone::from_posix_tz(&format!(":{}", path.display())))
+    });
+    strict_test_support::ensure_that(
+      observed,
+      "a required file reports its I/O or TZif decoding failure",
+      |probe| matches!(probe,Ok([Err(ZoneError::InvalidTzFile(_)),Err(ZoneError::Io(cause))]) if super::missing_path(cause)),
+    )
+    .map(drop)
+    .map_err(Box::new)
+  }
 
-    let utc_local_time_types = vec![utc];
-    let fixed_extra_rule = TransitionRule::from(cet);
+  /// UTC seconds bracketing the 2005 leap second, and their reverse conversion.
+  type LeapReadings = ([Option<i64>; 4], [Option<i64>; 3]);
 
-    let time_zone_1 = TimeZone::new(vec![], utc_local_time_types.clone(), vec![], None)?;
-    let time_zone_2 = TimeZone::new(vec![], utc_local_time_types.clone(), vec![], Some(fixed_extra_rule))?;
-    let time_zone_3 = TimeZone::new(vec![Transition::new(0, 0)], utc_local_time_types.clone(), vec![], None)?;
-    let time_zone_4 = TimeZone::new(
-      vec![Transition::new(i32::MIN.into(), 0), Transition::new(0, 1)],
-      vec![utc, cet],
-      Vec::new(),
-      Some(fixed_extra_rule),
-    )?;
+  /// Valid UTC lookup, adjacent-year failure, integer conversion failure, and footer validation.
+  type AnnualLimits = (
+    Result<LocalTimeType, ZoneError>,
+    Result<LocalTimeType, ZoneError>,
+    Result<LocalTimeType, ZoneError>,
+    Result<TimeZone, ZoneError>,
+  );
 
-    assert_eq!(*time_zone_1.find_local_time_type(0)?, utc);
-    assert_eq!(*time_zone_2.find_local_time_type(0)?, cet);
+  #[test]
+  fn recurring_rules_retain_the_cause_of_unrepresentable_years() -> crate::PredicateTest<Result<AnnualLimits, ZoneError>> {
+    use core::error::Error;
+    use core::num::TryFromIntError;
 
-    assert_eq!(*time_zone_3.find_local_time_type(-1)?, utc);
-    assert_eq!(*time_zone_3.find_local_time_type(0)?, utc);
-
-    assert_eq!(*time_zone_4.find_local_time_type(-1)?, utc);
-    assert_eq!(*time_zone_4.find_local_time_type(0)?, cet);
-
-    let time_zone_err = TimeZone::new(vec![Transition::new(0, 0)], utc_local_time_types, vec![], Some(fixed_extra_rule));
-    assert!(time_zone_err.is_err());
-
-    Ok(())
+    let limits = TransitionRule::from_tz_string(b"STD0DST,M3.1.0,M10.1.0", false).and_then(|rule| {
+      let zone = TimeZone::new(vec![], rule.local_time_types().collect(), vec![], Some(&rule))?;
+      let first_year = -67_768_100_567_971_200;
+      Ok((
+        zone.find_local_time_type(0).copied(),
+        zone.find_local_time_type(first_year).copied(),
+        zone.find_local_time_type(i64::MAX).copied(),
+        TimeZone::new(
+          vec![Transition::new(first_year, 0)],
+          rule.local_time_types().collect(),
+          vec![],
+          Some(&rule),
+        ),
+      ))
+    });
+    strict_test_support::ensure_that(
+      limits,
+      "annual lookup and footer validation preserve the failing calendar operation",
+      |record| {
+        let Ok((
+          Ok(ref winter),
+          Err(ZoneError::FindLocalTimeType("out of range date time")),
+          Err(
+            ref wide @ ZoneError::YearRange {
+              year, ..
+            },
+          ),
+          Err(ZoneError::TimeZone("out of range date time")),
+        )) = *record
+        else {
+          return false;
+        };
+        winter.offset() == 0 && year > i64::from(i32::MAX) && wide.source().is_some_and(<dyn Error>::is::<TryFromIntError>)
+      },
+    )
+    .map(drop)
+    .map_err(Box::new)
   }
 
   #[test]
-  fn test_time_zone_from_posix_tz() -> Result<(), Error> {
-    #[cfg(unix)]
-    {
-      // if the TZ var is set, this essentially _overrides_ the
-      // time set by the localtime symlink
-      // so just ensure that ::local() acts as expected
-      // in this case
-      if let Ok(tz) = std::env::var("TZ") {
-        let time_zone_local = TimeZone::local(Some(tz.as_str()))?;
-        let time_zone_local_1 = TimeZone::from_posix_tz(&tz)?;
-        assert_eq!(time_zone_local, time_zone_local_1);
-      }
-
-      // `TimeZone::from_posix_tz("UTC")` will return `Error` if the environment does not have
-      // a time zone database, like for example some docker containers.
-      // In that case skip the test.
-      if let Ok(time_zone_utc) = TimeZone::from_posix_tz("UTC") {
-        assert_eq!(time_zone_utc.find_local_time_type(0)?.offset(), 0);
-      }
-    }
-
-    assert!(TimeZone::from_posix_tz("EST5EDT,0/0,J365/25").is_err());
-    assert_eq!(TimeZone::from_posix_tz("").unwrap().find_local_time_type(0)?.offset(), 0);
-
-    Ok(())
+  fn test_leap_seconds() -> crate::PredicateTest<Result<LeapReadings, ZoneError>> {
+    let time_zone = LocalTimeType::new(0, false, Some(b"UTC")).and_then(|utc| TimeZone::new(Vec::new(), vec![utc], recorded_leaps(), None));
+    let readings = time_zone.map(|zone| {
+      (
+        [1_136_073_621, 1_136_073_622, 1_136_073_623, 1_136_073_624].map(|stamp| zone.unix_leap_time_to_unix_time(stamp)),
+        [1_136_073_599, 1_136_073_600, 1_136_073_601].map(|stamp| zone.unix_time_to_unix_leap_time(stamp)),
+      )
+    });
+    strict_test_support::ensure_that(
+      readings,
+      "the inserted second maps to the repeated Unix second and the inverse selects the later instant",
+      |read| {
+        read.as_ref().is_ok_and(|&(unix, leap)| {
+          unix == [1_136_073_599, 1_136_073_600, 1_136_073_600, 1_136_073_601].map(Some)
+            && leap == [1_136_073_621, 1_136_073_623, 1_136_073_624].map(Some)
+        })
+      },
+    )
+    .map(drop)
+    .map_err(Box::new)
   }
 
-  #[test]
-  fn test_leap_seconds() -> Result<(), Error> {
-    let time_zone = TimeZone::new(
-      Vec::new(),
-      vec![LocalTimeType::new(0, false, Some(b"UTC"))?],
-      vec![
-        LeapSecond::new(78796800, 1),
-        LeapSecond::new(94694401, 2),
-        LeapSecond::new(126230402, 3),
-        LeapSecond::new(157766403, 4),
-        LeapSecond::new(189302404, 5),
-        LeapSecond::new(220924805, 6),
-        LeapSecond::new(252460806, 7),
-        LeapSecond::new(283996807, 8),
-        LeapSecond::new(315532808, 9),
-        LeapSecond::new(362793609, 10),
-        LeapSecond::new(394329610, 11),
-        LeapSecond::new(425865611, 12),
-        LeapSecond::new(489024012, 13),
-        LeapSecond::new(567993613, 14),
-        LeapSecond::new(631152014, 15),
-        LeapSecond::new(662688015, 16),
-        LeapSecond::new(709948816, 17),
-        LeapSecond::new(741484817, 18),
-        LeapSecond::new(773020818, 19),
-        LeapSecond::new(820454419, 20),
-        LeapSecond::new(867715220, 21),
-        LeapSecond::new(915148821, 22),
-        LeapSecond::new(1136073622, 23),
-        LeapSecond::new(1230768023, 24),
-        LeapSecond::new(1341100824, 25),
-        LeapSecond::new(1435708825, 26),
-        LeapSecond::new(1483228826, 27),
-      ],
-      None,
-    )?;
-
-    let time_zone_ref = time_zone.as_ref();
-
-    assert!(matches!(time_zone_ref.unix_leap_time_to_unix_time(1136073621), Ok(1136073599)));
-    assert!(matches!(time_zone_ref.unix_leap_time_to_unix_time(1136073622), Ok(1136073600)));
-    assert!(matches!(time_zone_ref.unix_leap_time_to_unix_time(1136073623), Ok(1136073600)));
-    assert!(matches!(time_zone_ref.unix_leap_time_to_unix_time(1136073624), Ok(1136073601)));
-
-    assert!(matches!(time_zone_ref.unix_time_to_unix_leap_time(1136073599), Ok(1136073621)));
-    assert!(matches!(time_zone_ref.unix_time_to_unix_leap_time(1136073600), Ok(1136073623)));
-    assert!(matches!(time_zone_ref.unix_time_to_unix_leap_time(1136073601), Ok(1136073624)));
-
-    Ok(())
-  }
+  /// Earliest table validation and the latest table's construction and lookup outcomes.
+  type LeapLimits = (ZoneResult<TimeZone>, ZoneResult<ZoneResult<LocalTimeType>>);
 
   #[test]
-  fn test_leap_seconds_overflow() -> Result<(), Error> {
-    let time_zone_err = TimeZone::new(
+  fn test_leap_seconds_overflow() -> crate::PredicateTest<LeapLimits> {
+    let earliest = TimeZone::new(
       vec![Transition::new(i64::MIN, 0)],
       vec![LocalTimeType::UTC],
       vec![LeapSecond::new(0, 1)],
-      Some(TransitionRule::from(LocalTimeType::UTC)),
+      Some(&TransitionRule::from(LocalTimeType::UTC)),
     );
-    assert!(time_zone_err.is_err());
-
-    let time_zone = TimeZone::new(
+    let latest = TimeZone::new(
       vec![Transition::new(i64::MAX, 0)],
       vec![LocalTimeType::UTC],
       vec![LeapSecond::new(0, 1)],
       None,
-    )?;
-    assert!(matches!(time_zone.find_local_time_type(i64::MAX), Err(Error::FindLocalTimeType(_))));
-
-    Ok(())
+    )
+    .map(|rules| rules.find_local_time_type(i64::MAX).copied());
+    strict_test_support::ensure_that(
+      (earliest, latest),
+      "leap corrections exceeding i64 report rule validation and lookup errors",
+      |pair| matches!(pair, (Err(ZoneError::TimeZone(_)), Ok(Err(ZoneError::FindLocalTimeType(_))))),
+    )
+    .map(drop)
+    .map_err(Box::new)
   }
 
+  /// Rules, clock reading, expected seconds east of UTC and native local resolution.
+  type ExtremeTransition = (
+    Result<TimeZone, ZoneError>,
+    Option<crate::NaiveDateTime>,
+    i32,
+    Option<Result<crate::MappedLocalTime<LocalTimeType>, ZoneError>>,
+  );
+
   #[test]
-  fn test_find_local_time_type_from_local_overflow() -> Result<(), Error> {
-    use crate::MappedLocalTime;
-
-    let local = crate::NaiveDate::from_ymd_opt(2020, 1, 1)
-      .unwrap()
-      .and_hms_opt(0, 0, 0)
-      .unwrap();
-
-    // A transition timestamp near `i64::MAX` plus a positive offset overflows when mapping a
-    // local time; near `i64::MIN` a negative offset underflows.
-    let near_max = TimeZone::new(
-      vec![Transition::new(i64::MAX, 1)],
-      vec![LocalTimeType::UTC, LocalTimeType::new(3600, false, Some(b"FOO"))?],
-      Vec::new(),
-      None,
-    )?;
-    assert_eq!(
-      near_max.find_local_time_type_from_local(local)?,
-      MappedLocalTime::Single(LocalTimeType::UTC)
-    );
-
-    let near_min = TimeZone::new(
-      vec![Transition::new(i64::MIN, 0)],
-      vec![LocalTimeType::new(-3600, false, Some(b"FOO"))?, LocalTimeType::UTC],
-      Vec::new(),
-      None,
-    )?;
-    assert!(near_min.find_local_time_type_from_local(local).is_ok());
-
-    Ok(())
+  fn test_find_local_time_type_from_local_overflow() -> crate::PredicateTest<[ExtremeTransition; 2]> {
+    let wall = crate::NaiveDate::from_ymd_opt(2020, 1, 1).map(|day| day.and_time(crate::NaiveTime::MIN));
+    let table = |instant: i64, seconds, index| {
+      let shift = LocalTimeType::new(seconds, false, Some(b"FOO"))?;
+      let types = if instant.is_negative() {
+        vec![shift, LocalTimeType::UTC]
+      } else {
+        vec![LocalTimeType::UTC, shift]
+      };
+      TimeZone::new(vec![Transition::new(instant, index)], types, vec![], None)
+    };
+    let observations = [(i64::MAX, 3600, 1, 0), (i64::MIN, -3600, 0, -3600)].map(|(instant, seconds, index, expected)| {
+      let rules = table(instant, seconds, index);
+      let mapped = wall
+        .zip(rules.as_ref().ok())
+        .map(|(local, zone)| zone.find_local_time_type_from_local(local));
+      (rules, wall, expected, mapped)
+    });
+    strict_test_support::ensure_that(
+      observations,
+      "a representable wall reading resolves even with a transition at either i64 limit",
+      |rows| {
+        rows.iter().all(
+          |&(_, _, expected, ref actual)| matches!(*actual, Some(Ok(crate::MappedLocalTime::Single(kind))) if kind.offset() == expected),
+        )
+      },
+    )
+    .map(drop)
+    .map_err(Box::new)
   }
 }

@@ -1,3 +1,5 @@
 ## Consumers and conventions
 
-`mod.rs`'s `TimeZone` trait is the primary source of `DateTime` constructors (`with_ymd_and_hms`, `timestamp_opt`, `from_local_datetime`, `from_utc_datetime`, …); several `Date`-based methods (`ymd`, `yo`, `isoywd`, `datetime_from_str`) are deprecated. Tests here are upstream-style, and the `tz_info` submodule carries extensive unit tests over real TZif byte fixtures — keep those as the contract when changing the parser.
+`TimeZone::resolve_local_datetime` takes a `NaiveDateTime` by value and returns `MappedLocalTime` for wall-clock gaps and folds. At a known UTC instant, `offset_from_utc_datetime`, `resolve_utc_datetime`, and `DateTime::with_timezone` return a `Result` with the zone's `OffsetError`. Fixed offsets and UTC use `Infallible`. System-local conversions return `LocalOffsetError` with the requested instant and the platform lookup result. For Unix timestamp constructors, `Ok(None)` denotes an invalid calendar input and `Err` denotes an unavailable offset. Every signed nanosecond count fits the calendar.
+
+Use `NaiveDate` for date-only values. Attach a clock reading before resolving it through a timezone. Preserve the real `TZif` fixtures in `tz_info` when changing the parser.

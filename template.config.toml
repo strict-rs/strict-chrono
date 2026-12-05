@@ -1,4 +1,4 @@
-schema-version = "0.3.2"
+schema-version = "0.3.3"
 
 [template]
 id = "rust-template"
@@ -12,17 +12,7 @@ branch = "main"
 
 [ecosystems.cargo.features]
 canonical-profile = "rkyv"
-matrix-profiles = [
-  "no-default",
-  "default",
-  "rkyv-base",
-  "rkyv",
-  "rkyv-16-le",
-  "rkyv-16-be",
-  "rkyv-32-be",
-  "rkyv-64-le",
-  "rkyv-64-be",
-]
+matrix-profiles = ["no-default", "default", "rkyv-base", "rkyv", "rkyv-16", "rkyv-64"]
 
 [[ecosystems.cargo.features.profiles]]
 name = "no-default"
@@ -40,88 +30,38 @@ features = ["chrono/default", "chrono/rkyv", "chrono/rkyv-validation"]
 [[ecosystems.cargo.features.profiles]]
 name = "rkyv"
 mode = "all-except"
-exclude = [
-  "chrono/rkyv-16",
-  "chrono/rkyv-64",
-  "chrono-rkyv-migrate/legacy-16-le",
-  "chrono-rkyv-migrate/legacy-16-be",
-  "chrono-rkyv-migrate/legacy-32-be",
-  "chrono-rkyv-migrate/legacy-64-le",
-  "chrono-rkyv-migrate/legacy-64-be",
-]
+exclude = ["chrono/rkyv-16", "chrono/rkyv-64"]
 
 [[ecosystems.cargo.features.profiles]]
-name = "rkyv-16-le"
+name = "rkyv-16"
 mode = "all-except"
-exclude = [
-  "chrono/rkyv-32",
-  "chrono/rkyv-64",
-  "chrono-rkyv-migrate/default",
-  "chrono-rkyv-migrate/legacy-16-be",
-  "chrono-rkyv-migrate/legacy-32-le",
-  "chrono-rkyv-migrate/legacy-32-be",
-  "chrono-rkyv-migrate/legacy-64-le",
-  "chrono-rkyv-migrate/legacy-64-be",
-]
+exclude = ["chrono/rkyv-32", "chrono/rkyv-64"]
 
 [[ecosystems.cargo.features.profiles]]
-name = "rkyv-16-be"
+name = "rkyv-64"
 mode = "all-except"
-exclude = [
-  "chrono/rkyv-32",
-  "chrono/rkyv-64",
-  "chrono-rkyv-migrate/default",
-  "chrono-rkyv-migrate/legacy-16-le",
-  "chrono-rkyv-migrate/legacy-32-le",
-  "chrono-rkyv-migrate/legacy-32-be",
-  "chrono-rkyv-migrate/legacy-64-le",
-  "chrono-rkyv-migrate/legacy-64-be",
-]
-
-[[ecosystems.cargo.features.profiles]]
-name = "rkyv-32-be"
-mode = "all-except"
-exclude = [
-  "chrono/rkyv-16",
-  "chrono/rkyv-64",
-  "chrono-rkyv-migrate/default",
-  "chrono-rkyv-migrate/legacy-16-le",
-  "chrono-rkyv-migrate/legacy-16-be",
-  "chrono-rkyv-migrate/legacy-32-le",
-  "chrono-rkyv-migrate/legacy-64-le",
-  "chrono-rkyv-migrate/legacy-64-be",
-]
-
-[[ecosystems.cargo.features.profiles]]
-name = "rkyv-64-le"
-mode = "all-except"
-exclude = [
-  "chrono/rkyv-16",
-  "chrono/rkyv-32",
-  "chrono-rkyv-migrate/default",
-  "chrono-rkyv-migrate/legacy-16-le",
-  "chrono-rkyv-migrate/legacy-16-be",
-  "chrono-rkyv-migrate/legacy-32-le",
-  "chrono-rkyv-migrate/legacy-32-be",
-  "chrono-rkyv-migrate/legacy-64-be",
-]
-
-[[ecosystems.cargo.features.profiles]]
-name = "rkyv-64-be"
-mode = "all-except"
-exclude = [
-  "chrono/rkyv-16",
-  "chrono/rkyv-32",
-  "chrono-rkyv-migrate/default",
-  "chrono-rkyv-migrate/legacy-16-le",
-  "chrono-rkyv-migrate/legacy-16-be",
-  "chrono-rkyv-migrate/legacy-32-le",
-  "chrono-rkyv-migrate/legacy-32-be",
-  "chrono-rkyv-migrate/legacy-64-le",
-]
+exclude = ["chrono/rkyv-16", "chrono/rkyv-32"]
 
 [ecosystems.cargo.layout]
 kind = "flat"
+
+# Baseline the current coverage counts. Template compares the unrounded ratios.
+[ecosystems.cargo.coverage.production.total]
+regions   = 89.926 # 5731 of 6373 regions
+functions = 92.026 # 958 of 1041 functions
+
+# Schema 0.3.3 sets one per-file floor per population and metric.
+[ecosystems.cargo.coverage.production.per-file]
+regions   = 75.939 # src/naive/internals.rs, 101 of 133 regions
+functions = 66.666 # src/lib.rs, 6 of 9 functions
+lines     = 71.428 # src/naive/internals.rs, 75 of 105 lines
+branches  = 50.0   # src/naive.rs, 4 of 8 branches
+
+[ecosystems.cargo.coverage.non-production.total]
+branches = 53.696 # 581 of 1082 branches
+
+[ecosystems.cargo.coverage.non-production.per-file]
+branches = 50.0 # Lowest observed branch coverage in test definitions
 
 [update.opt-outs]
 files    = []

@@ -1,26 +1,58 @@
 //! Checked conversion of platform wall-clock samples.
 
+#[cfg(any(feature = "std", feature = "core-error"))]
+use core::error::Error;
 use core::fmt;
 #[cfg(feature = "std")]
 use std::time::SystemTime;
-#[cfg(feature = "std")]
-use std::time::UNIX_EPOCH;
 
+#[cfg(feature = "std")]
+pub use system_time::SystemTimeRangeError;
+#[cfg(feature = "std")]
+use system_time::signed_seconds;
+
+#[cfg(feature = "clock")]
 use crate::DateTime;
 #[cfg(feature = "std")]
 use crate::OutOfRangeError;
-#[cfg(feature = "std")]
-use crate::TimeDelta;
+#[cfg(feature = "clock")]
 use crate::Utc;
 
-/// A platform clock sample that cannot be represented as a [`DateTime<Utc>`].
+/// Failure to acquire a wall-clock reading, represent it in UTC, or find its local offset.
+#[cfg(feature = "now")]
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum ClockError {
+  /// The platform failed before it supplied a usable native clock sample.
+  #[cfg(not(all(
+    target_family = "wasm",
+    feature = "wasmbind",
+    not(any(target_os = "emscripten", target_os = "wasi", target_os = "linux"))
+  )))]
+  #[error("could not acquire native wall time")]
+  Acquisition(#[from] strict_system_clock::ClockError),
+  /// The acquired sample could not be represented in Chrono's calendar.
+  #[error("could not convert the wall-clock sample to UTC")]
+  Conversion(#[from] DateTimeConversionError),
+  /// Local timezone rules did not supply a unique offset for the observed UTC instant.
+  #[cfg(feature = "clock")]
+  #[error("could not resolve a local offset for {utc}")]
+  LocalOffset {
+    /// The UTC sample that was successfully acquired and converted.
+    utc:     DateTime<Utc>,
+    /// The complete platform offset lookup result.
+    offsets: crate::MappedLocalTime<crate::FixedOffset>,
+  },
+}
+
+/// A platform sample that cannot be represented in the requested calendar or timezone.
 ///
 /// Each variant retains the original sample. A time before the Unix epoch is
 /// supported and is not itself an error.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub enum DateTimeConversionError {
-  /// The sample's distance from the Unix epoch exceeds [`TimeDelta`]'s range.
+  /// The sample's distance from the Unix epoch exceeds [`crate::TimeDelta`]'s range.
   #[cfg(feature = "std")]
   SystemTimeDuration {
     /// The original platform sample.
@@ -28,11 +60,21 @@ pub enum DateTimeConversionError {
     /// The native duration conversion failure.
     source: OutOfRangeError,
   },
-  /// The sample is outside [`DateTime::MIN_UTC`] through [`DateTime::MAX_UTC`].
+  /// The sample is outside [`crate::DateTime::MIN_UTC`] through [`crate::DateTime::MAX_UTC`].
   #[cfg(feature = "std")]
   SystemTime {
     /// The original platform sample.
     sample: SystemTime,
+  },
+  /// The native sample fits UTC, but local timezone rules did not supply a unique offset.
+  #[cfg(feature = "clock")]
+  LocalSystemTime {
+    /// The original native sample.
+    sample:  SystemTime,
+    /// Its successfully converted UTC instant.
+    utc:     DateTime<Utc>,
+    /// The complete offset lookup result.
+    offsets: crate::MappedLocalTime<crate::FixedOffset>,
   },
   /// The JavaScript date is invalid or outside Chrono's supported calendar.
   #[cfg(all(
@@ -50,21 +92,30 @@ pub enum DateTimeConversionError {
 
 impl fmt::Display for DateTimeConversionError {
   fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-    match self {
+    match *self {
       #[cfg(feature = "std")]
       Self::SystemTimeDuration {
         sample,
-        source,
+        ref source,
       } => {
         write!(
           formatter,
-          "system time {sample:?} cannot be represented relative to the Unix epoch: {source}"
+          "system time {} cannot be represented relative to the Unix epoch: {source}",
+          signed_seconds(sample)
         )
       }
       #[cfg(feature = "std")]
       Self::SystemTime {
         sample,
-      } => write!(formatter, "system time {sample:?} is outside Chrono's calendar range"),
+      } => write!(
+        formatter,
+        "system time {} is outside Chrono's calendar range",
+        signed_seconds(sample)
+      ),
+      #[cfg(feature = "clock")]
+      Self::LocalSystemTime {
+        utc, ..
+      } => write!(formatter, "could not resolve a local offset for {utc}"),
       #[cfg(all(
         target_family = "wasm",
         feature = "wasmbind",
@@ -83,15 +134,19 @@ impl fmt::Display for DateTimeConversionError {
 }
 
 #[cfg(any(feature = "std", feature = "core-error"))]
-impl core::error::Error for DateTimeConversionError {
-  fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
-    match self {
+impl Error for DateTimeConversionError {
+  fn source(&self) -> Option<&(dyn Error + 'static)> {
+    match *self {
       #[cfg(feature = "std")]
       Self::SystemTimeDuration {
-        source, ..
+        ref source, ..
       } => Some(source),
       #[cfg(feature = "std")]
       Self::SystemTime {
+        ..
+      } => None,
+      #[cfg(feature = "clock")]
+      Self::LocalSystemTime {
         ..
       } => None,
       #[cfg(all(
@@ -106,81 +161,115 @@ impl core::error::Error for DateTimeConversionError {
   }
 }
 
-impl DateTime<Utc> {
-  /// Converts a platform wall-clock sample without panicking on an out-of-range time.
-  ///
-  /// This does not acquire a new sample. Times on either side of the Unix epoch
-  /// retain their full nanosecond precision. The platform's range and resolution
-  /// still apply to the supplied [`SystemTime`].
-  ///
-  /// # Errors
-  ///
-  /// Returns [`DateTimeConversionError`] containing `sample` when its distance
-  /// from the epoch or its calendar date is outside Chrono's supported range.
-  ///
-  /// ```
-  /// # #[cfg(feature = "std")]
-  /// # fn main() -> Result<(), chrono::DateTimeConversionError> {
-  /// use std::time::UNIX_EPOCH;
-  ///
-  /// use chrono::DateTime;
-  /// use chrono::Utc;
-  ///
-  /// let instant = DateTime::<Utc>::from_system_time(UNIX_EPOCH)?;
-  /// assert_eq!(instant, DateTime::UNIX_EPOCH);
-  /// # Ok(())
-  /// # }
-  /// # #[cfg(not(feature = "std"))]
-  /// # fn main() {}
-  /// ```
-  #[cfg(feature = "std")]
-  pub fn from_system_time(sample: SystemTime) -> Result<Self, DateTimeConversionError> {
-    let (duration, before_epoch) = match sample.duration_since(UNIX_EPOCH) {
-      Ok(duration) => (duration, false),
+/// Interpret the platform epoch in both directions under the native `std` feature.
+#[cfg(feature = "std")]
+mod system_time {
+  use core::fmt;
+  use std::time::Duration;
+  use std::time::SystemTime;
+  use std::time::UNIX_EPOCH;
+
+  use super::DateTimeConversionError;
+  use crate::DateTime;
+  use crate::NaiveDateTime;
+  use crate::TimeDelta;
+  use crate::TimeZone;
+  use crate::Utc;
+
+  /// The host cannot represent the supplied calendar instant as a `SystemTime`.
+  #[derive(thiserror::Error)]
+  #[error("system time cannot represent the calendar instant {instant:?}")]
+  pub struct SystemTimeRangeError<Zone: TimeZone> {
+    /// The entire input, retaining the instant and its original timezone offset.
+    pub instant: DateTime<Zone>,
+  }
+
+  impl<Zone: TimeZone> fmt::Debug for SystemTimeRangeError<Zone> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+      formatter
+        .debug_struct("SystemTimeRangeError")
+        .field("instant", &self.instant)
+        .finish()
+    }
+  }
+
+  /// Distance and direction of a native sample relative to the Unix epoch.
+  fn epoch_distance(sample: SystemTime) -> (Duration, bool) {
+    match sample.duration_since(UNIX_EPOCH) {
+      Ok(distance) => (distance, false),
       Err(before) => (before.duration(), true),
-    };
-    let delta = TimeDelta::from_std(duration).map_err(|source| DateTimeConversionError::SystemTimeDuration {
-      sample,
-      source,
-    })?;
-    let datetime = if before_epoch {
-      Self::UNIX_EPOCH.checked_sub_signed(delta)
-    } else {
-      Self::UNIX_EPOCH.checked_add_signed(delta)
-    };
-    datetime.ok_or(DateTimeConversionError::SystemTime {
-      sample,
+    }
+  }
+
+  /// Show an out-of-range sample without first narrowing it to a calendar or a signed count.
+  pub(super) fn signed_seconds(sample: SystemTime) -> impl fmt::Display {
+    let (distance, before_epoch) = epoch_distance(sample);
+    let sign = if before_epoch { "-" } else { "+" };
+    fmt::from_fn(move |output| {
+      write!(
+        output,
+        "{sign}{}.{:09} s from the Unix epoch",
+        distance.as_secs(),
+        distance.subsec_nanos()
+      )
     })
   }
 
-  /// Converts a JavaScript date without treating an invalid date as the Unix epoch.
-  ///
-  /// JavaScript dates have integer millisecond precision. A valid date before
-  /// the Unix epoch retains its sign. The date is sampled once; errors preserve
-  /// both the object and the milliseconds observed at that moment.
-  ///
-  /// # Errors
-  ///
-  /// Returns [`DateTimeConversionError::JsDate`] for an invalid JavaScript date
-  /// (`NaN`) or a date outside Chrono's calendar range.
-  #[cfg(all(
-    target_family = "wasm",
-    feature = "wasmbind",
-    not(any(target_os = "emscripten", target_os = "wasi", target_os = "linux"))
-  ))]
-  pub fn from_js_date(sample: js_sys::Date) -> Result<Self, DateTimeConversionError> {
-    use num_traits::ToPrimitive;
+  impl TryFrom<SystemTime> for DateTime<Utc> {
+    type Error = DateTimeConversionError;
 
-    let milliseconds = sample.get_time();
-    milliseconds
-      .to_i64()
-      .and_then(Self::from_timestamp_millis)
-      .ok_or(DateTimeConversionError::JsDate {
+    fn try_from(sample: SystemTime) -> Result<Self, Self::Error> {
+      let (duration, before_epoch) = epoch_distance(sample);
+      let delta = TimeDelta::from_std(duration).map_err(|source| DateTimeConversionError::SystemTimeDuration {
         sample,
-        milliseconds,
+        source,
+      })?;
+      let epoch = Self::UNIX_EPOCH.naive_utc();
+      let utc = if before_epoch {
+        epoch.checked_sub_signed(delta)
+      } else {
+        epoch.checked_add_signed(delta)
+      };
+      utc.map(NaiveDateTime::and_utc).ok_or(DateTimeConversionError::SystemTime {
+        sample,
       })
+    }
+  }
+
+  #[cfg(feature = "clock")]
+  impl TryFrom<SystemTime> for DateTime<crate::Local> {
+    type Error = DateTimeConversionError;
+
+    fn try_from(sample: SystemTime) -> Result<Self, Self::Error> {
+      let utc = DateTime::<Utc>::from_system_time(sample)?;
+      utc
+        .with_timezone(&crate::Local)
+        .map_err(|failure| DateTimeConversionError::LocalSystemTime {
+          sample,
+          utc,
+          offsets: failure.offsets,
+        })
+    }
+  }
+
+  impl<Zone: TimeZone> TryFrom<DateTime<Zone>> for SystemTime {
+    type Error = SystemTimeRangeError<Zone>;
+
+    fn try_from(instant: DateTime<Zone>) -> Result<Self, Self::Error> {
+      let span = instant.naive_utc().signed_duration_since(DateTime::UNIX_EPOCH.naive_utc());
+      let magnitude = span.unsigned_magnitude();
+      let sample = if span < TimeDelta::zero() {
+        UNIX_EPOCH.checked_sub(magnitude)
+      } else {
+        UNIX_EPOCH.checked_add(magnitude)
+      };
+      sample.ok_or(SystemTimeRangeError {
+        instant,
+      })
+    }
   }
 }
 
-#[cfg(all(test, feature = "std", not(target_family = "wasm")))]
+#[cfg(test)]
+#[cfg(all(feature = "std", not(target_family = "wasm")))]
 mod tests;

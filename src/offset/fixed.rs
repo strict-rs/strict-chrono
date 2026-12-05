@@ -3,8 +3,8 @@
 
 //! The time zone which has a fixed offset from UTC.
 
+use core::convert::Infallible;
 use core::fmt;
-use core::str::FromStr;
 
 #[cfg(feature = "rkyv")]
 use rkyv::Archive;
@@ -16,10 +16,6 @@ use rkyv::Serialize;
 use super::MappedLocalTime;
 use super::Offset;
 use super::TimeZone;
-use crate::format::OUT_OF_RANGE;
-use crate::format::ParseError;
-use crate::format::scan;
-use crate::naive::NaiveDate;
 use crate::naive::NaiveDateTime;
 
 /// The time zone with fixed offset, from UTC-23:59:59 to UTC+23:59:59.
@@ -35,19 +31,15 @@ use crate::naive::NaiveDateTime;
   rkyv(compare(PartialEq), derive(Clone, Copy, PartialEq, Eq, Hash, Debug))
 )]
 pub struct FixedOffset {
+  /// Seconds added to UTC to obtain local time, strictly within one day.
   local_minus_utc: i32,
 }
 
 impl FixedOffset {
-  /// Makes a new `FixedOffset` for the Eastern Hemisphere with given timezone difference.
-  /// The negative `secs` means the Western Hemisphere.
-  ///
-  /// Panics on the out-of-bound `secs`.
-  #[deprecated(since = "0.4.23", note = "use `east_opt()` instead")]
-  #[must_use]
-  pub fn east(secs: i32) -> FixedOffset {
-    FixedOffset::east_opt(secs).expect("FixedOffset::east out of bounds")
-  }
+  /// UTC expressed as a fixed offset.
+  pub(super) const UTC: Self = Self {
+    local_minus_utc: 0
+  };
 
   /// Makes a new `FixedOffset` for the Eastern Hemisphere with given timezone difference.
   /// The negative `secs` means the Western Hemisphere.
@@ -57,22 +49,28 @@ impl FixedOffset {
   /// # Example
   ///
   /// ```
-  /// # #[cfg(feature = "alloc")] {
   /// use chrono::FixedOffset;
   /// use chrono::TimeZone;
-  /// let hour = 3600;
-  /// let datetime = FixedOffset::east_opt(5 * hour)
-  ///   .unwrap()
-  ///   .with_ymd_and_hms(2016, 11, 08, 0, 0, 0)
-  ///   .unwrap();
-  /// assert_eq!(&datetime.to_rfc3339(), "2016-11-08T00:00:00+05:00")
+  /// # #[cfg(feature = "alloc")]
+  /// # fn main() -> impl std::process::Termination {
+  /// let datetime = FixedOffset::east_opt(18_000)
+  ///   .and_then(|zone| zone.with_ymd_and_hms(2016, 11, 8, 0, 0, 0).single());
+  /// let wire = datetime.map(|instant| instant.to_rfc3339());
+  /// strict_test_support::ensure_eq(
+  ///   wire,
+  ///   Some("2016-11-08T00:00:00+05:00".to_owned()),
+  ///   "five-hour offset",
+  /// )
+  /// .map(drop)
   /// # }
+  /// # #[cfg(not(feature = "alloc"))]
+  /// # fn main() {}
   /// ```
   #[must_use]
-  pub const fn east_opt(secs: i32) -> Option<FixedOffset> {
-    if -86_400 < secs && secs < 86_400 {
-      Some(FixedOffset {
-        local_minus_utc: secs
+  pub const fn east_opt(seconds: i32) -> Option<Self> {
+    if seconds.unsigned_abs() < 86_400 {
+      Some(Self {
+        local_minus_utc: seconds
       })
     } else {
       None
@@ -82,189 +80,198 @@ impl FixedOffset {
   /// Makes a new `FixedOffset` for the Western Hemisphere with given timezone difference.
   /// The negative `secs` means the Eastern Hemisphere.
   ///
-  /// Panics on the out-of-bound `secs`.
-  #[deprecated(since = "0.4.23", note = "use `west_opt()` instead")]
-  #[must_use]
-  pub fn west(secs: i32) -> FixedOffset {
-    FixedOffset::west_opt(secs).expect("FixedOffset::west out of bounds")
-  }
-
-  /// Makes a new `FixedOffset` for the Western Hemisphere with given timezone difference.
-  /// The negative `secs` means the Eastern Hemisphere.
-  ///
   /// Returns `None` on the out-of-bound `secs`.
   ///
   /// # Example
   ///
   /// ```
-  /// # #[cfg(feature = "alloc")] {
   /// use chrono::FixedOffset;
   /// use chrono::TimeZone;
-  /// let hour = 3600;
-  /// let datetime = FixedOffset::west_opt(5 * hour)
-  ///   .unwrap()
-  ///   .with_ymd_and_hms(2016, 11, 08, 0, 0, 0)
-  ///   .unwrap();
-  /// assert_eq!(&datetime.to_rfc3339(), "2016-11-08T00:00:00-05:00")
+  /// # #[cfg(feature = "alloc")]
+  /// # fn main() -> impl std::process::Termination {
+  /// let datetime = FixedOffset::west_opt(18_000)
+  ///   .and_then(|zone| zone.with_ymd_and_hms(2016, 11, 8, 0, 0, 0).single());
+  /// let wire = datetime.map(|instant| instant.to_rfc3339());
+  /// strict_test_support::ensure_eq(
+  ///   wire,
+  ///   Some("2016-11-08T00:00:00-05:00".to_owned()),
+  ///   "five-hour offset",
+  /// )
+  /// .map(drop)
   /// # }
+  /// # #[cfg(not(feature = "alloc"))]
+  /// # fn main() {}
   /// ```
   #[must_use]
-  pub const fn west_opt(secs: i32) -> Option<FixedOffset> {
-    if -86_400 < secs && secs < 86_400 {
-      Some(FixedOffset {
-        local_minus_utc: -secs
-      })
-    } else {
-      None
+  pub const fn west_opt(seconds: i32) -> Option<Self> {
+    match seconds.checked_neg() {
+      Some(east) => Self::east_opt(east),
+      None => None,
     }
   }
 
   /// Returns the number of seconds to add to convert from UTC to the local time.
   #[inline]
-  pub const fn local_minus_utc(&self) -> i32 {
+  #[must_use]
+  pub const fn local_minus_utc(self) -> i32 {
     self.local_minus_utc
   }
 
   /// Returns the number of seconds to add to convert from the local time to UTC.
   #[inline]
-  pub const fn utc_minus_local(&self) -> i32 {
-    -self.local_minus_utc
+  #[must_use]
+  pub const fn utc_minus_local(self) -> i32 {
+    self.local_minus_utc.saturating_neg()
   }
-}
 
-/// Parsing a `str` into a `FixedOffset` uses the format [`%z`](crate::format::strftime).
-impl FromStr for FixedOffset {
-  type Err = ParseError;
-  fn from_str(s: &str) -> Result<Self, Self::Err> {
-    let (_, offset) = scan::timezone_offset(s, scan::colon_or_space, false, false, true)?;
-    Self::east_opt(offset).ok_or(OUT_OF_RANGE)
+  /// Return the sign and the absolute hour, minute, and second components.
+  ///
+  /// Keep the sign separate from the hours so an offset such as `-00:30` remains negative.
+  /// A representable offset is less than 24 hours in either direction.
+  pub(crate) const fn components(self) -> (char, u32, u32, u32) {
+    let sign = if self.local_minus_utc.is_negative() { '-' } else { '+' };
+    let seconds = self.local_minus_utc.unsigned_abs();
+    let minutes = seconds.div_euclid(60);
+    (sign, minutes.div_euclid(60), minutes.rem_euclid(60), seconds.rem_euclid(60))
   }
 }
 
 impl TimeZone for FixedOffset {
-  type Offset = FixedOffset;
+  type Offset = Self;
+  type OffsetError = Infallible;
 
-  fn from_offset(offset: &FixedOffset) -> FixedOffset {
+  fn from_offset(offset: &Self) -> Self {
     *offset
   }
 
-  fn offset_from_local_date(&self, _local: &NaiveDate) -> MappedLocalTime<FixedOffset> {
-    MappedLocalTime::Single(*self)
-  }
-  fn offset_from_local_datetime(&self, _local: &NaiveDateTime) -> MappedLocalTime<FixedOffset> {
+  fn offset_from_local_datetime(&self, _local: NaiveDateTime) -> MappedLocalTime<Self> {
     MappedLocalTime::Single(*self)
   }
 
-  fn offset_from_utc_date(&self, _utc: &NaiveDate) -> FixedOffset {
-    *self
-  }
-  fn offset_from_utc_datetime(&self, _utc: &NaiveDateTime) -> FixedOffset {
-    *self
+  fn offset_from_utc_datetime(&self, _utc: NaiveDateTime) -> Result<Self, Self::OffsetError> {
+    Ok(*self)
   }
 }
 
 impl Offset for FixedOffset {
-  fn fix(&self) -> FixedOffset {
+  fn fix(&self) -> Self {
     *self
   }
 }
 
 impl fmt::Debug for FixedOffset {
-  fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-    let offset = self.local_minus_utc;
-    let (sign, offset) = if offset < 0 { ('-', -offset) } else { ('+', offset) };
-    let sec = offset.rem_euclid(60);
-    let mins = offset.div_euclid(60);
-    let min = mins.rem_euclid(60);
-    let hour = mins.div_euclid(60);
-    if sec == 0 {
-      write!(f, "{sign}{hour:02}:{min:02}")
+  fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+    let (sign, hours, minutes, seconds) = self.components();
+    if seconds == 0 {
+      write!(formatter, "{sign}{hours:02}:{minutes:02}")
     } else {
-      write!(f, "{sign}{hour:02}:{min:02}:{sec:02}")
+      write!(formatter, "{sign}{hours:02}:{minutes:02}:{seconds:02}")
     }
   }
 }
 
 impl fmt::Display for FixedOffset {
-  fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-    fmt::Debug::fmt(self, f)
+  fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fmt::Debug::fmt(self, formatter)
   }
 }
 
 #[cfg(feature = "defmt")]
 impl defmt::Format for FixedOffset {
-  fn format(&self, f: defmt::Formatter) {
-    let offset = self.local_minus_utc;
-    let (sign, offset) = if offset < 0 { ('-', -offset) } else { ('+', offset) };
-    let sec = offset.rem_euclid(60);
-    let mins = offset.div_euclid(60);
-    let min = mins.rem_euclid(60);
-    let hour = mins.div_euclid(60);
-    if sec == 0 {
-      defmt::write!(f, "{}{:02}:{:02}", sign, hour, min)
+  fn format(&self, formatter: defmt::Formatter<'_>) {
+    let (sign, hours, minutes, seconds) = self.components();
+    if seconds == 0 {
+      defmt::write!(formatter, "{}{:02}:{:02}", sign, hours, minutes);
     } else {
-      defmt::write!(f, "{}{:02}:{:02}:{:02}", sign, hour, min, sec)
+      defmt::write!(formatter, "{}{:02}:{:02}:{:02}", sign, hours, minutes, seconds);
     }
   }
 }
 
 #[cfg(all(feature = "arbitrary", feature = "std"))]
 impl arbitrary::Arbitrary<'_> for FixedOffset {
-  fn arbitrary(u: &mut arbitrary::Unstructured) -> arbitrary::Result<FixedOffset> {
-    let secs = u.int_in_range(-86_399..=86_399)?;
-    let fixed_offset = FixedOffset::east_opt(secs)
-      .expect("Could not generate a valid chrono::FixedOffset. It looks like implementation of Arbitrary for FixedOffset is erroneous.");
-    Ok(fixed_offset)
+  fn arbitrary(input: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Self> {
+    let seconds = input.int_in_range(-86_399..=86_399)?;
+    Self::east_opt(seconds).ok_or(arbitrary::Error::IncorrectFormat)
   }
 }
 
 #[cfg(test)]
 mod tests {
-  use std::str::FromStr;
+  //! Fixed offset bounds, text representations and archive round trips.
+  use strict_test_support::PredicateFailure;
+  use strict_test_support::ensure_eq;
+  use strict_test_support::ensure_that;
 
   use super::FixedOffset;
-  use crate::offset::TimeZone;
+  use crate::DateTime;
+  use crate::MappedLocalTime;
+  use crate::ParseError;
+  use crate::TimeZone as _;
+  #[cfg(feature = "rkyv-validation")]
+  use crate::rkyv::ArchiveFailure;
+  #[cfg(feature = "rkyv-validation")]
+  use crate::rkyv::check_archives;
+
+  /// Keep the original offset and the complete local-time mapping alongside its expected
+  /// representation.
+  type ZonedCase = (Option<FixedOffset>, Option<MappedLocalTime<DateTime<FixedOffset>>>, &'static str);
 
   #[test]
-  fn test_date_extreme_offset() {
-    // starting from 0.3 we don't have an offset exceeding one day.
-    // this makes everything easier!
-    let offset = FixedOffset::east_opt(86399).unwrap();
-    assert_eq!(
-      format!("{:?}", offset.with_ymd_and_hms(2012, 2, 29, 5, 6, 7).unwrap()),
-      "2012-02-29T05:06:07+23:59:59"
-    );
-    let offset = FixedOffset::east_opt(-86399).unwrap();
-    assert_eq!(
-      format!("{:?}", offset.with_ymd_and_hms(2012, 2, 29, 5, 6, 7).unwrap()),
-      "2012-02-29T05:06:07-23:59:59"
-    );
-    let offset = FixedOffset::west_opt(86399).unwrap();
-    assert_eq!(
-      format!("{:?}", offset.with_ymd_and_hms(2012, 3, 4, 5, 6, 7).unwrap()),
-      "2012-03-04T05:06:07-23:59:59"
-    );
-    let offset = FixedOffset::west_opt(-86399).unwrap();
-    assert_eq!(
-      format!("{:?}", offset.with_ymd_and_hms(2012, 3, 4, 5, 6, 7).unwrap()),
-      "2012-03-04T05:06:07+23:59:59"
-    );
+  fn date_extreme_offsets_keep_seconds_and_hemisphere() -> crate::PredicateTest<[ZonedCase; 4]> {
+    let cases = [
+      (FixedOffset::east_opt(86_399), 2, 29, "2012-02-29T05:06:07+23:59:59"),
+      (FixedOffset::east_opt(-86_399), 2, 29, "2012-02-29T05:06:07-23:59:59"),
+      (FixedOffset::west_opt(86_399), 3, 4, "2012-03-04T05:06:07-23:59:59"),
+      (FixedOffset::west_opt(-86_399), 3, 4, "2012-03-04T05:06:07+23:59:59"),
+    ]
+    .map(|(offset, month, day, expected)| {
+      let mapped = offset.map(|zone| zone.with_ymd_and_hms(2012, month, day, 5, 6, 7));
+      (offset, mapped, expected)
+    });
+    ensure_that(cases, "extreme fixed offsets map uniquely and retain their seconds", |rows| {
+      rows.iter().all(|& (offset, mapping, expected)| {
+        matches!(mapping, Some(MappedLocalTime::Single(instant)) if Some(*instant.offset()) == offset && format!("{instant:?}") == expected)
+      })
+    })
+    .map(drop)
+    .map_err(Box::new)
   }
 
+  /// Both directional constructors at a rejected displacement.
+  type Directions = [Option<FixedOffset>; 2];
+
   #[test]
-  fn test_parse_offset() {
-    let offset = FixedOffset::from_str("-0500").unwrap();
-    assert_eq!(offset.local_minus_utc, -5 * 3600);
-    let offset = FixedOffset::from_str("-08:00").unwrap();
-    assert_eq!(offset.local_minus_utc, -8 * 3600);
-    let offset = FixedOffset::from_str("+06:30").unwrap();
-    assert_eq!(offset.local_minus_utc, (6 * 3600) + 1800);
+  fn offsets_reject_a_full_day_and_integer_extremes() -> crate::ComparisonTest<[Directions; 4]> {
+    let results = [-86_400, 86_400, i32::MIN, i32::MAX].map(|seconds| [FixedOffset::east_opt(seconds), FixedOffset::west_opt(seconds)]);
+    ensure_eq(results, [[None; 2]; 4], "offsets must be strictly within a day")
+      .map(drop)
+      .map_err(Box::new)
+  }
+
+  /// Parsed offsets retain the native success or parse error.
+  type ParsedOffset = (&'static str, Result<FixedOffset, ParseError>, i32);
+
+  #[test]
+  fn parses_signed_offsets_with_and_without_a_colon() -> Result<(), PredicateFailure<[ParsedOffset; 3]>> {
+    let cases =
+      [("-0500", -18_000), ("-08:00", -28_800), ("+06:30", 23_400)].map(|(input, seconds)| (input, input.parse::<FixedOffset>(), seconds));
+    ensure_that(cases, "text offsets retain the signed seconds", |rows| {
+      rows.iter().all(|&(_, ref decoded, seconds)| {
+        decoded
+          .as_ref()
+          .is_ok_and(|offset| offset.local_minus_utc() == seconds && offset.utc_minus_local() == seconds.saturating_neg())
+      })
+    })
+    .map(drop)
   }
 
   #[test]
   #[cfg(feature = "rkyv-validation")]
-  fn test_rkyv_validation() {
-    let offset = FixedOffset::from_str("-0500").unwrap();
-    assert_eq!(crate::rkyv_test::roundtrip(&offset).unwrap(), offset);
+  fn archive_preserves_signed_seconds() -> Result<(), ArchiveFailure<FixedOffset, 1>> {
+    let offset = FixedOffset {
+      local_minus_utc: -18_000
+    };
+    check_archives([offset], PartialEq::eq).map(drop)
   }
 }

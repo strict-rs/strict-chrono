@@ -5,15 +5,9 @@
 
 use core::fmt;
 
-#[cfg(feature = "rkyv")]
-use rkyv::Archive;
-#[cfg(feature = "rkyv")]
-use rkyv::Deserialize;
-#[cfg(feature = "rkyv")]
-use rkyv::Serialize;
-
 use super::internals::YearFlags;
 
+crate::ordered_archive! {
 /// ISO 8601 week.
 ///
 /// This type, combined with [`Weekday`](../enum.Weekday.html),
@@ -21,19 +15,13 @@ use super::internals::YearFlags;
 /// One can retrieve this type from the existing [`Datelike`](../trait.Datelike.html) types
 /// via the [`Datelike::iso_week`](../trait.Datelike.html#tymethod.iso_week) method.
 #[derive(PartialEq, Eq, PartialOrd, Ord, Copy, Clone, Hash)]
-#[cfg_attr(
-  feature = "rkyv",
-  derive(Archive, Deserialize, Serialize),
-  rkyv(
-    compare(PartialEq, PartialOrd),
-    derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Hash)
-  )
-)]
 pub struct IsoWeek {
+  /// Packed ISO year, week number, and Gregorian year flags.
   // Note that this allows for larger year range than `NaiveDate`.
   // This is crucial because we have an edge case for the first and last week supported,
   // which year number might not match the calendar year number.
   ywf: i32, // (year << 10) | (week << 4) | flag
+}
 }
 
 impl IsoWeek {
@@ -42,54 +30,67 @@ impl IsoWeek {
   // because the year range for the week date and the calendar date do not match, and
   // it is confusing to have a date that is out of range in one and not in another.
   // Currently we sidestep this issue by making `IsoWeek` fully dependent of `Datelike`.
-  pub(super) fn from_yof(year: i32, ordinal: u32, year_flags: YearFlags) -> Self {
-    let rawweek = (ordinal + year_flags.isoweek_delta()) / 7;
-    let (year, week) = if rawweek < 1 {
-      // previous year
-      let prevlastweek = YearFlags::from_year(year - 1).nisoweeks();
-      (year - 1, prevlastweek)
-    } else {
-      let lastweek = year_flags.nisoweeks();
-      if rawweek > lastweek {
-        // next year
-        (year + 1, 1)
-      } else {
-        (year, rawweek)
+  #[allow(
+    clippy::single_call_fn,
+    reason = "keeps ISO year-boundary classification alongside the packed ISO week representation"
+  )]
+  pub(super) const fn from_yof(year: i32, ordinal: u32, year_flags: YearFlags) -> Self {
+    // The packed calendar reserves enough headroom for both neighboring ISO years.
+    let candidate = ordinal.saturating_add(year_flags.isoweek_delta()).div_euclid(7);
+    let (iso_year, week, flags) = match candidate {
+      0 => {
+        let previous = year.saturating_sub(1);
+        let previous_flags = YearFlags::from_year(previous);
+        (previous, previous_flags.nisoweeks(), previous_flags)
       }
+      number if number > year_flags.nisoweeks() => {
+        let following = year.saturating_add(1);
+        (following, 1, YearFlags::from_year(following))
+      }
+      number => (year, number, year_flags),
     };
-    let flags = YearFlags::from_year(year);
-    IsoWeek {
-      ywf: (year << 10) | (week << 4) as i32 | i32::from(flags.0),
+    Self {
+      ywf: (iso_year << 10) | ((week << 4) | flags.bits()).cast_signed(),
     }
   }
 
+  #[must_use]
   /// Returns the year number for this ISO week.
   ///
   /// # Example
   ///
   /// ```
+  /// # fn main() -> impl std::process::Termination {
   /// use chrono::Datelike;
   /// use chrono::NaiveDate;
   /// use chrono::Weekday;
   ///
-  /// let d = NaiveDate::from_isoywd_opt(2015, 1, Weekday::Mon).unwrap();
-  /// assert_eq!(d.iso_week().year(), 2015);
+  /// let year = NaiveDate::from_isoywd_opt(2015, 1, Weekday::Mon).map(|date| date.iso_week().year());
+  /// strict_test_support::ensure_eq(year, Some(2015), "ISO week year").map(drop)
+  /// # }
   /// ```
   ///
   /// This year number might not match the calendar year number.
   /// Continuing the example...
   ///
   /// ```
+  /// # fn main() -> impl std::process::Termination {
   /// # use chrono::{NaiveDate, Datelike, Weekday};
-  /// # let d = NaiveDate::from_isoywd_opt(2015, 1, Weekday::Mon).unwrap();
-  /// assert_eq!(d.year(), 2014);
-  /// assert_eq!(d, NaiveDate::from_ymd_opt(2014, 12, 29).unwrap());
+  /// # let date = NaiveDate::from_isoywd_opt(2015, 1, Weekday::Mon);
+  /// strict_test_support::ensure_eq(
+  ///   (date.map(|day| day.year()), date),
+  ///   (Some(2014), NaiveDate::from_ymd_opt(2014, 12, 29)),
+  ///   "the first week of 2015 begins in the previous calendar year",
+  /// )
+  /// .map(drop)
+  /// # }
   /// ```
   #[inline]
-  pub const fn year(&self) -> i32 {
+  pub const fn year(self) -> i32 {
     self.ywf >> 10
   }
 
+  #[must_use]
   /// Returns the ISO week number starting from 1.
   ///
   /// The return value ranges from 1 to 53. (The last week of year differs by years.)
@@ -97,179 +98,159 @@ impl IsoWeek {
   /// # Example
   ///
   /// ```
+  /// # fn main() -> impl std::process::Termination {
   /// use chrono::Datelike;
   /// use chrono::NaiveDate;
   /// use chrono::Weekday;
   ///
-  /// let d = NaiveDate::from_isoywd_opt(2015, 15, Weekday::Mon).unwrap();
-  /// assert_eq!(d.iso_week().week(), 15);
+  /// let week = NaiveDate::from_isoywd_opt(2015, 15, Weekday::Mon).map(|date| {
+  ///   let iso = date.iso_week();
+  ///   (iso.week(), iso.week0())
+  /// });
+  /// strict_test_support::ensure_eq(week, Some((15, 14)), "ISO week in both numbering systems")
+  ///   .map(drop)
+  /// # }
   /// ```
   #[inline]
-  pub const fn week(&self) -> u32 {
-    ((self.ywf >> 4) & 0x3f) as u32
+  pub const fn week(self) -> u32 {
+    (self.ywf.cast_unsigned() >> 4) & 0x3f
   }
 
+  #[must_use]
   /// Returns the ISO week number starting from 0.
   ///
   /// The return value ranges from 0 to 52. (The last week of year differs by years.)
   ///
-  /// # Example
-  ///
-  /// ```
-  /// use chrono::Datelike;
-  /// use chrono::NaiveDate;
-  /// use chrono::Weekday;
-  ///
-  /// let d = NaiveDate::from_isoywd_opt(2015, 15, Weekday::Mon).unwrap();
-  /// assert_eq!(d.iso_week().week0(), 14);
-  /// ```
+  /// See [`Self::week`] for the same week expressed in both numbering systems.
   #[inline]
-  pub const fn week0(&self) -> u32 {
-    ((self.ywf >> 4) & 0x3f) as u32 - 1
+  pub const fn week0(self) -> u32 {
+    self.week().saturating_sub(1)
   }
 }
 
 /// The `Debug` output of the ISO week `w` is the same as
-/// [`d.format("%G-W%V")`](../format/strftime/index.html)
+/// [`d.format_with_pattern("%G-W%V")`](../format/strftime/index.html)
 /// where `d` is any `NaiveDate` value in that week.
 ///
 /// # Example
 ///
 /// ```
+/// # fn main() -> impl std::process::Termination {
 /// use chrono::Datelike;
 /// use chrono::NaiveDate;
 ///
-/// assert_eq!(
-///   format!(
-///     "{:?}",
-///     NaiveDate::from_ymd_opt(2015, 9, 5).unwrap().iso_week()
-///   ),
-///   "2015-W36"
-/// );
-/// assert_eq!(
-///   format!("{:?}", NaiveDate::from_ymd_opt(0, 1, 3).unwrap().iso_week()),
-///   "0000-W01"
-/// );
-/// assert_eq!(
-///   format!(
-///     "{:?}",
-///     NaiveDate::from_ymd_opt(9999, 12, 31).unwrap().iso_week()
-///   ),
-///   "9999-W52"
-/// );
+/// let text = [(2015, 9, 5), (0, 1, 3), (9999, 12, 31)].map(|(year, month, day)| {
+///   NaiveDate::from_ymd_opt(year, month, day).map(|date| format!("{:?}", date.iso_week()))
+/// });
+/// strict_test_support::ensure_eq(
+///   text,
+///   ["2015-W36", "0000-W01", "9999-W52"].map(|expected| Some(expected.to_owned())),
+///   "four-digit ISO week years",
+/// )
+/// .map(drop)
+/// # }
 /// ```
 ///
 /// ISO 8601 requires an explicit sign for years before 1 BCE or after 9999 CE.
 ///
 /// ```
+/// # fn main() -> impl std::process::Termination {
 /// # use chrono::{NaiveDate, Datelike};
-/// assert_eq!(
-///   format!("{:?}", NaiveDate::from_ymd_opt(0, 1, 2).unwrap().iso_week()),
-///   "-0001-W52"
-/// );
-/// assert_eq!(
-///   format!(
-///     "{:?}",
-///     NaiveDate::from_ymd_opt(10000, 12, 31).unwrap().iso_week()
-///   ),
-///   "+10000-W52"
-/// );
+/// let text = [(0, 1, 2), (10_000, 12, 31)].map(|(year, month, day)| {
+///   NaiveDate::from_ymd_opt(year, month, day).map(|date| format!("{:?}", date.iso_week()))
+/// });
+/// strict_test_support::ensure_eq(
+///   text,
+///   ["-0001-W52", "+10000-W52"].map(|expected| Some(expected.to_owned())),
+///   "ISO week years outside the four-digit range carry a sign",
+/// )
+/// .map(drop)
+/// # }
 /// ```
 impl fmt::Debug for IsoWeek {
-  fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-    let year = self.year();
-    let week = self.week();
-    if (0..=9999).contains(&year) {
-      write!(f, "{year:04}-W{week:02}")
-    } else {
-      // ISO 8601 requires the explicit sign for out-of-range years
-      write!(f, "{year:+05}-W{week:02}")
-    }
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    write!(f, "{}-W{:02}", super::IsoYear(self.year()), self.week())
   }
 }
 
 #[cfg(feature = "defmt")]
 impl defmt::Format for IsoWeek {
-  fn format(&self, fmt: defmt::Formatter) {
-    let year = self.year();
-    let week = self.week();
-    if (0..=9999).contains(&year) {
-      defmt::write!(fmt, "{:04}-W{:02}", year, week)
-    } else {
-      // ISO 8601 requires the explicit sign for out-of-range years
-      let sign = ['+', '-'][(year < 0) as usize];
-      defmt::write!(fmt, "{}{:05}-W{:02}", sign, year.abs(), week)
-    }
+  fn format(&self, fmt: defmt::Formatter<'_>) {
+    defmt::write!(fmt, "{}-W{:02}", super::IsoYear(self.year()), self.week());
   }
 }
 
 #[cfg(test)]
 mod tests {
-  use crate::Datelike;
+  use crate::Datelike as _;
+  use crate::format::DisplayReading;
+  use crate::naive::date::MAX_YEAR;
+  use crate::naive::date::MIN_YEAR;
   use crate::naive::date::NaiveDate;
-  use crate::naive::date::{
-    self,
-  };
+  #[cfg(feature = "rkyv-validation")]
+  use crate::rkyv::ArchiveFailure;
+  #[cfg(feature = "rkyv-validation")]
+  use crate::rkyv::check_archives;
+
+  /// ISO week at a calendar limit and the independent public spelling.
+  type WeekLimit = (super::IsoWeek, i32, &'static str, Vec<DisplayReading>);
 
   #[test]
-  fn test_iso_week_extremes() {
-    let minweek = NaiveDate::MIN.iso_week();
-    let maxweek = NaiveDate::MAX.iso_week();
-
-    assert_eq!(minweek.year(), date::MIN_YEAR);
-    assert_eq!(minweek.week(), 1);
-    assert_eq!(minweek.week0(), 0);
-    #[cfg(feature = "alloc")]
-    assert_eq!(format!("{minweek:?}"), NaiveDate::MIN.format("%G-W%V").to_string());
-
-    assert_eq!(maxweek.year(), date::MAX_YEAR + 1);
-    assert_eq!(maxweek.week(), 1);
-    assert_eq!(maxweek.week0(), 0);
-    #[cfg(feature = "alloc")]
-    assert_eq!(format!("{maxweek:?}"), NaiveDate::MAX.format("%G-W%V").to_string());
+  fn test_iso_week_extremes() -> Result<(), strict_test_support::PredicateFailure<[WeekLimit; 2]>> {
+    let limits = [
+      (NaiveDate::MIN, MIN_YEAR, "-262143-W01"),
+      (NaiveDate::MAX, MAX_YEAR.saturating_add(1), "+262143-W01"),
+    ]
+    .map(|(calendar, year, expected)| {
+      let iso = calendar.iso_week();
+      #[cfg(feature = "alloc")]
+      let text = vec![
+        DisplayReading::record(&format_args!("{iso:?}")),
+        DisplayReading::record(&calendar.format_with_pattern("%G-W%V")),
+      ];
+      #[cfg(not(feature = "alloc"))]
+      let text = vec![DisplayReading::record(&format_args!("{iso:?}"))];
+      (iso, year, expected, text)
+    });
+    strict_test_support::ensure_that(
+      limits,
+      "ISO year, one- and zero-based weeks and text agree at the calendar limits",
+      |samples| {
+        samples.iter().all(|&(week, year, expected, ref forms)| {
+          week.year() == year && (week.week(), week.week0()) == (1, 0) && forms.iter().all(|form| form.matches(expected))
+        })
+      },
+    )
+    .map(drop)
   }
 
-  #[test]
-  fn test_iso_week_equivalence_for_first_week() {
-    let monday = NaiveDate::from_ymd_opt(2024, 12, 30).unwrap();
-    let friday = NaiveDate::from_ymd_opt(2025, 1, 3).unwrap();
-
-    assert_eq!(monday.iso_week(), friday.iso_week());
-  }
+  /// The ISO week readings on both sides of a Gregorian year boundary.
+  type YearBoundaryWeeks = Option<(super::IsoWeek, super::IsoWeek)>;
 
   #[test]
-  fn test_iso_week_equivalence_for_last_week() {
-    let monday = NaiveDate::from_ymd_opt(2026, 12, 28).unwrap();
-    let friday = NaiveDate::from_ymd_opt(2027, 1, 1).unwrap();
-
-    assert_eq!(monday.iso_week(), friday.iso_week());
-  }
-
-  #[test]
-  fn test_iso_week_ordering_for_first_week() {
-    let monday = NaiveDate::from_ymd_opt(2024, 12, 30).unwrap();
-    let friday = NaiveDate::from_ymd_opt(2025, 1, 3).unwrap();
-
-    assert!(monday.iso_week() >= friday.iso_week());
-    assert!(monday.iso_week() <= friday.iso_week());
-  }
-
-  #[test]
-  fn test_iso_week_ordering_for_last_week() {
-    let monday = NaiveDate::from_ymd_opt(2026, 12, 28).unwrap();
-    let friday = NaiveDate::from_ymd_opt(2027, 1, 1).unwrap();
-
-    assert!(monday.iso_week() >= friday.iso_week());
-    assert!(monday.iso_week() <= friday.iso_week());
+  fn iso_week_equality_and_order_span_the_calendar_year() -> crate::PredicateTest<[YearBoundaryWeeks; 2]> {
+    let samples =
+      [((2024, 12, 30), (2025, 1, 3)), ((2026, 12, 28), (2027, 1, 1))].map(|((year, month, day), (next_year, next_month, next_day))| {
+        let monday = NaiveDate::from_ymd_opt(year, month, day)?.iso_week();
+        let friday = NaiveDate::from_ymd_opt(next_year, next_month, next_day)?.iso_week();
+        Some((monday, friday))
+      });
+    strict_test_support::ensure_that(
+      samples,
+      "Monday and Friday on opposite sides of New Year have an equal ISO week and ordering",
+      |cases| {
+        cases
+          .iter()
+          .all(|pair| pair.is_some_and(|(monday, friday)| monday == friday && monday.cmp(&friday).is_eq()))
+      },
+    )
+    .map(drop)
+    .map_err(Box::new)
   }
 
   #[test]
   #[cfg(feature = "rkyv-validation")]
-  fn test_rkyv_validation() {
-    let minweek = NaiveDate::MIN.iso_week();
-    assert_eq!(crate::rkyv_test::roundtrip(&minweek).unwrap(), minweek);
-
-    let maxweek = NaiveDate::MAX.iso_week();
-    assert_eq!(crate::rkyv_test::roundtrip(&maxweek).unwrap(), maxweek);
+  fn test_rkyv_validation() -> Result<(), ArchiveFailure<super::IsoWeek, 2>> {
+    check_archives([NaiveDate::MIN.iso_week(), NaiveDate::MAX.iso_week()], PartialEq::eq).map(drop)
   }
 }

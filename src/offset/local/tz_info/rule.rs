@@ -1,15 +1,13 @@
-use std::cmp::Ordering;
+use core::iter::once;
 
-use super::CUMUL_DAY_IN_MONTHS_NORMAL_YEAR;
-use super::DAY_IN_MONTHS_NORMAL_YEAR;
-use super::DAYS_PER_WEEK;
-use super::Error;
+use super::super::weekday_in_transition_month;
 use super::SECONDS_PER_DAY;
+use super::ZoneError;
 use super::parser::Cursor;
 use super::timezone::LocalTimeType;
-use super::timezone::SECONDS_PER_WEEK;
-use crate::Datelike;
-use crate::NaiveDateTime;
+use crate::Datelike as _;
+use crate::Days;
+use crate::NaiveDate;
 
 /// Transition rule
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
@@ -24,28 +22,28 @@ impl TransitionRule {
   /// Parse a POSIX TZ string containing a time zone description, as described in [the POSIX documentation of the `TZ` environment variable](https://pubs.opengroup.org/onlinepubs/9699919799/basedefs/V1_chap08.html).
   ///
   /// TZ string extensions from [RFC 8536](https://datatracker.ietf.org/doc/html/rfc8536#section-3.3.1) may be used.
-  pub(super) fn from_tz_string(tz_string: &[u8], use_string_extensions: bool) -> Result<Self, Error> {
+  pub(super) fn from_tz_string(tz_string: &[u8], use_string_extensions: bool) -> Result<Self, ZoneError> {
     let mut cursor = Cursor::new(tz_string);
 
     let std_time_zone = Some(parse_name(&mut cursor)?);
-    let std_offset = parse_offset(&mut cursor)?;
+    let std_offset = TimeField::Offset.read(&mut cursor)?;
 
     if cursor.is_empty() {
-      return Ok(LocalTimeType::new(-std_offset, false, std_time_zone)?.into());
+      return Ok(LocalTimeType::new(std_offset.saturating_neg(), false, std_time_zone)?.into());
     }
 
     let dst_time_zone = Some(parse_name(&mut cursor)?);
 
     let dst_offset = match cursor.peek() {
-      Some(&b',') => std_offset - 3600,
-      Some(_) => parse_offset(&mut cursor)?,
+      Some(&b',') => std_offset.saturating_sub(3600),
+      Some(_) => TimeField::Offset.read(&mut cursor)?,
       None => {
-        return Err(Error::UnsupportedTzString("DST start and end rules must be provided"));
+        return Err(ZoneError::UnsupportedTzString("DST start and end rules must be provided"));
       }
     };
 
     if cursor.is_empty() {
-      return Err(Error::UnsupportedTzString("DST start and end rules must be provided"));
+      return Err(ZoneError::UnsupportedTzString("DST start and end rules must be provided"));
     }
 
     cursor.read_tag(b",")?;
@@ -55,13 +53,13 @@ impl TransitionRule {
     let (dst_end, dst_end_time) = RuleDay::parse(&mut cursor, use_string_extensions)?;
 
     if !cursor.is_empty() {
-      return Err(Error::InvalidTzString("remaining data after parsing TZ string"));
+      return Err(ZoneError::InvalidTzString("remaining data after parsing TZ string"));
     }
 
     Ok(
       AlternateTime::new(
-        LocalTimeType::new(-std_offset, false, std_time_zone)?,
-        LocalTimeType::new(-dst_offset, true, dst_time_zone)?,
+        &LocalTimeType::new(std_offset.saturating_neg(), false, std_time_zone)?,
+        &LocalTimeType::new(dst_offset.saturating_neg(), true, dst_time_zone)?,
         dst_start,
         dst_start_time,
         dst_end,
@@ -73,32 +71,36 @@ impl TransitionRule {
 
   /// Find the local time type associated to the transition rule at the specified Unix time in
   /// seconds
-  pub(super) fn find_local_time_type(&self, unix_time: i64) -> Result<&LocalTimeType, Error> {
-    match self {
-      TransitionRule::Fixed(local_time_type) => Ok(local_time_type),
-      TransitionRule::Alternate(alternate_time) => alternate_time.find_local_time_type(unix_time),
+  pub(super) fn find_local_time_type(&self, unix_time: i64) -> Result<&LocalTimeType, ZoneError> {
+    match *self {
+      Self::Fixed(ref local_time_type) => Ok(local_time_type),
+      Self::Alternate(ref alternate_time) => alternate_time.find_local_time_type(unix_time),
     }
   }
 
-  /// Find the local time type associated to the transition rule at the specified Unix time in
-  /// seconds
-  pub(super) fn find_local_time_type_from_local(&self, local_time: NaiveDateTime) -> Result<crate::MappedLocalTime<LocalTimeType>, Error> {
-    match self {
-      TransitionRule::Fixed(local_time_type) => Ok(crate::MappedLocalTime::Single(*local_time_type)),
-      TransitionRule::Alternate(alternate_time) => alternate_time.find_local_time_type_from_local(local_time),
-    }
+  /// Offset types a fixed or recurring rule can select, including a footer-only daylight offset.
+  #[allow(
+    clippy::single_call_fn,
+    reason = "keeps the rule's selectable offset types available to both POSIX initialization and footer-aware local lookup"
+  )]
+  pub(super) fn local_time_types(&self) -> impl Iterator<Item = LocalTimeType> {
+    let (standard, daylight) = match *self {
+      Self::Fixed(fixed) => (fixed, None),
+      Self::Alternate(annual) => (annual.std, Some(annual.dst)),
+    };
+    once(standard).chain(daylight)
   }
 }
 
 impl From<LocalTimeType> for TransitionRule {
   fn from(inner: LocalTimeType) -> Self {
-    TransitionRule::Fixed(inner)
+    Self::Fixed(inner)
   }
 }
 
 impl From<AlternateTime> for TransitionRule {
   fn from(inner: AlternateTime) -> Self {
-    TransitionRule::Alternate(inner)
+    Self::Alternate(inner)
   }
 }
 
@@ -121,22 +123,25 @@ pub(super) struct AlternateTime {
 
 impl AlternateTime {
   /// Construct a transition rule representing alternate local time types
+  #[allow(
+    clippy::single_call_fn,
+    reason = "validates both transition times before constructing an alternating rule with its standard and daylight types"
+  )]
   const fn new(
-    std: LocalTimeType,
-    dst: LocalTimeType,
+    std: &LocalTimeType,
+    dst: &LocalTimeType,
     dst_start: RuleDay,
     dst_start_time: i32,
     dst_end: RuleDay,
     dst_end_time: i32,
-  ) -> Result<Self, Error> {
-    // Overflow is not possible
-    if !((dst_start_time as i64).abs() < SECONDS_PER_WEEK && (dst_end_time as i64).abs() < SECONDS_PER_WEEK) {
-      return Err(Error::TransitionRule("invalid DST start or end time"));
+  ) -> Result<Self, ZoneError> {
+    if dst_start_time.unsigned_abs() >= SECONDS_PER_WEEK || dst_end_time.unsigned_abs() >= SECONDS_PER_WEEK {
+      return Err(ZoneError::TransitionRule("invalid DST start or end time"));
     }
 
     Ok(Self {
-      std,
-      dst,
+      std: *std,
+      dst: *dst,
       dst_start,
       dst_start_time,
       dst_end,
@@ -146,253 +151,123 @@ impl AlternateTime {
 
   /// Find the local time type associated to the alternate transition rule at the specified Unix
   /// time in seconds
-  fn find_local_time_type(&self, unix_time: i64) -> Result<&LocalTimeType, Error> {
-    // Overflow is not possible
-    let dst_start_time_in_utc = self.dst_start_time as i64 - self.std.ut_offset as i64;
-    let dst_end_time_in_utc = self.dst_end_time as i64 - self.dst.ut_offset as i64;
-
-    let current_year = {
-      let dt = UtcDateTime::from_timespec(unix_time)?;
-      dt.year
-    };
-
-    // Check if the current year is valid for the following computations
-    if !(i32::MIN + 2..=i32::MAX - 2).contains(&current_year) {
-      return Err(Error::OutOfRange("out of range date time"));
+  fn find_local_time_type(&self, unix_time: i64) -> Result<&LocalTimeType, ZoneError> {
+    let current = utc_year(unix_time)?;
+    if !(i32::MIN.saturating_add(2)..=i32::MAX.saturating_sub(2)).contains(&current) {
+      return Err(ZoneError::OutOfRange("out of range date time"));
     }
-
-    let current_year_dst_start_unix_time = self.dst_start.unix_time(current_year, dst_start_time_in_utc);
-    let current_year_dst_end_unix_time = self.dst_end.unix_time(current_year, dst_end_time_in_utc);
-
-    // Check DST start/end Unix times for previous/current/next years to support for transition day
-    // times outside of [0h, 24h] range
-    let is_dst = match Ord::cmp(&current_year_dst_start_unix_time, &current_year_dst_end_unix_time) {
-      Ordering::Less | Ordering::Equal => {
-        if unix_time < current_year_dst_start_unix_time {
-          let previous_year_dst_end_unix_time = self.dst_end.unix_time(current_year - 1, dst_end_time_in_utc);
-          if unix_time < previous_year_dst_end_unix_time {
-            let previous_year_dst_start_unix_time = self.dst_start.unix_time(current_year - 1, dst_start_time_in_utc);
-            previous_year_dst_start_unix_time <= unix_time
-          } else {
-            false
-          }
-        } else if unix_time < current_year_dst_end_unix_time {
-          true
-        } else {
-          let next_year_dst_start_unix_time = self.dst_start.unix_time(current_year + 1, dst_start_time_in_utc);
-          if next_year_dst_start_unix_time <= unix_time {
-            let next_year_dst_end_unix_time = self.dst_end.unix_time(current_year + 1, dst_end_time_in_utc);
-            unix_time < next_year_dst_end_unix_time
-          } else {
-            false
-          }
-        }
-      }
-      Ordering::Greater => {
-        if unix_time < current_year_dst_end_unix_time {
-          let previous_year_dst_start_unix_time = self.dst_start.unix_time(current_year - 1, dst_start_time_in_utc);
-          if unix_time < previous_year_dst_start_unix_time {
-            let previous_year_dst_end_unix_time = self.dst_end.unix_time(current_year - 1, dst_end_time_in_utc);
-            unix_time < previous_year_dst_end_unix_time
-          } else {
-            true
-          }
-        } else if unix_time < current_year_dst_start_unix_time {
-          false
-        } else {
-          let next_year_dst_end_unix_time = self.dst_end.unix_time(current_year + 1, dst_end_time_in_utc);
-          if next_year_dst_end_unix_time <= unix_time {
-            let next_year_dst_start_unix_time = self.dst_start.unix_time(current_year + 1, dst_start_time_in_utc);
-            next_year_dst_start_unix_time <= unix_time
-          } else {
-            true
-          }
-        }
-      }
-    };
-
-    if is_dst { Ok(&self.dst) } else { Ok(&self.std) }
-  }
-
-  fn find_local_time_type_from_local(&self, local_time: NaiveDateTime) -> Result<crate::MappedLocalTime<LocalTimeType>, Error> {
-    // Year must be between i32::MIN + 2 and i32::MAX - 2, year in NaiveDate is always smaller.
-    let current_year = local_time.year();
-    let local_time = local_time.and_utc().timestamp();
-
-    let dst_start_transition_start = self.dst_start.unix_time(current_year, 0) + i64::from(self.dst_start_time);
-    let dst_start_transition_end =
-      self.dst_start.unix_time(current_year, 0) + i64::from(self.dst_start_time) + i64::from(self.dst.ut_offset)
-        - i64::from(self.std.ut_offset);
-
-    let dst_end_transition_start = self.dst_end.unix_time(current_year, 0) + i64::from(self.dst_end_time);
-    let dst_end_transition_end = self.dst_end.unix_time(current_year, 0) + i64::from(self.dst_end_time) + i64::from(self.std.ut_offset)
-      - i64::from(self.dst.ut_offset);
-
-    match self.std.ut_offset.cmp(&self.dst.ut_offset) {
-      Ordering::Equal => Ok(crate::MappedLocalTime::Single(self.std)),
-      Ordering::Less => {
-        if self.dst_start.transition_date(current_year).0 < self.dst_end.transition_date(current_year).0 {
-          // northern hemisphere
-          // For the DST END transition, the `start` happens at a later timestamp than the `end`.
-          if local_time <= dst_start_transition_start {
-            Ok(crate::MappedLocalTime::Single(self.std))
-          } else if local_time > dst_start_transition_start && local_time < dst_start_transition_end {
-            Ok(crate::MappedLocalTime::None)
-          } else if local_time >= dst_start_transition_end && local_time < dst_end_transition_end {
-            Ok(crate::MappedLocalTime::Single(self.dst))
-          } else if local_time >= dst_end_transition_end && local_time <= dst_end_transition_start {
-            Ok(crate::MappedLocalTime::Ambiguous(self.std, self.dst))
-          } else {
-            Ok(crate::MappedLocalTime::Single(self.std))
-          }
-        } else {
-          // southern hemisphere regular DST
-          // For the DST END transition, the `start` happens at a later timestamp than the `end`.
-          if local_time < dst_end_transition_end {
-            Ok(crate::MappedLocalTime::Single(self.dst))
-          } else if local_time >= dst_end_transition_end && local_time <= dst_end_transition_start {
-            Ok(crate::MappedLocalTime::Ambiguous(self.std, self.dst))
-          } else if local_time > dst_end_transition_end && local_time < dst_start_transition_start {
-            Ok(crate::MappedLocalTime::Single(self.std))
-          } else if local_time >= dst_start_transition_start && local_time < dst_start_transition_end {
-            Ok(crate::MappedLocalTime::None)
-          } else {
-            Ok(crate::MappedLocalTime::Single(self.dst))
-          }
-        }
-      }
-      Ordering::Greater => {
-        if self.dst_start.transition_date(current_year).0 < self.dst_end.transition_date(current_year).0 {
-          // southern hemisphere reverse DST
-          // For the DST END transition, the `start` happens at a later timestamp than the `end`.
-          if local_time < dst_start_transition_end {
-            Ok(crate::MappedLocalTime::Single(self.std))
-          } else if local_time >= dst_start_transition_end && local_time <= dst_start_transition_start {
-            Ok(crate::MappedLocalTime::Ambiguous(self.dst, self.std))
-          } else if local_time > dst_start_transition_start && local_time < dst_end_transition_start {
-            Ok(crate::MappedLocalTime::Single(self.dst))
-          } else if local_time >= dst_end_transition_start && local_time < dst_end_transition_end {
-            Ok(crate::MappedLocalTime::None)
-          } else {
-            Ok(crate::MappedLocalTime::Single(self.std))
-          }
-        } else {
-          // northern hemisphere reverse DST
-          // For the DST END transition, the `start` happens at a later timestamp than the `end`.
-          if local_time <= dst_end_transition_start {
-            Ok(crate::MappedLocalTime::Single(self.dst))
-          } else if local_time > dst_end_transition_start && local_time < dst_end_transition_end {
-            Ok(crate::MappedLocalTime::None)
-          } else if local_time >= dst_end_transition_end && local_time < dst_start_transition_end {
-            Ok(crate::MappedLocalTime::Single(self.std))
-          } else if local_time >= dst_start_transition_end && local_time <= dst_start_transition_start {
-            Ok(crate::MappedLocalTime::Ambiguous(self.dst, self.std))
-          } else {
-            Ok(crate::MappedLocalTime::Single(self.dst))
-          }
-        }
-      }
+    // Each transition clock is expressed using the offset in effect before the change.
+    let start_clock = i64::from(self.dst_start_time).saturating_sub(i64::from(self.std.ut_offset));
+    let end_clock = i64::from(self.dst_end_time).saturating_sub(i64::from(self.dst.ut_offset));
+    let mut latest = None;
+    // Extended POSIX clocks can shift a transition into an adjacent calendar year. The next
+    // year's rule can already take effect in December. If both transitions from the previous
+    // rule year are deferred into January, the second preceding year supplies the active type
+    // before those changes. Selecting the latest UTC event handles both seasonal orderings
+    // and daylight rules whose offset is smaller than the standard offset.
+    for year in current.saturating_sub(2)..=current.saturating_add(1) {
+      let transitions = [
+        (self.dst_start.unix_time(year, start_clock)?, &self.dst),
+        (self.dst_end.unix_time(year, end_clock)?, &self.std),
+      ];
+      // max_by_key selects the last equal instant. Later years take precedence, and the
+      // end of a season takes precedence over a simultaneous start in the same year.
+      latest = latest
+        .into_iter()
+        .chain(transitions)
+        .filter(|&(instant, _)| instant <= unix_time)
+        .max_by_key(|&(instant, _)| instant);
     }
+    latest
+      .map(|(_, selected)| selected)
+      .ok_or(ZoneError::OutOfRange("no preceding annual transition"))
   }
 }
 
 /// Parse time zone name
-fn parse_name<'a>(cursor: &mut Cursor<'a>) -> Result<&'a [u8], Error> {
-  match cursor.peek() {
-    Some(b'<') => {}
-    _ => return Ok(cursor.read_while(u8::is_ascii_alphabetic)?),
+fn parse_name<'a>(cursor: &mut Cursor<'a>) -> Result<&'a [u8], ZoneError> {
+  if cursor.peek().copied() != Some(b'<') {
+    return Ok(cursor.read_until(|byte| !byte.is_ascii_alphabetic())?);
   }
 
-  cursor.read_exact(1)?;
+  cursor.read_tag(b"<")?;
   let unquoted = cursor.read_until(|&x| x == b'>')?;
-  cursor.read_exact(1)?;
+  cursor.read_tag(b">")?;
   Ok(unquoted)
 }
 
-/// Parse time zone offset
-fn parse_offset(cursor: &mut Cursor) -> Result<i32, Error> {
-  let (sign, hour, minute, second) = parse_signed_hhmmss(cursor)?;
-
-  // The offset must fit in a `FixedOffset`, which is limited to ±23:59:59.
-  if !(0..=23).contains(&hour) {
-    return Err(Error::InvalidTzString("invalid offset hour"));
-  }
-  if !(0..=59).contains(&minute) {
-    return Err(Error::InvalidTzString("invalid offset minute"));
-  }
-  if !(0..=59).contains(&second) {
-    return Err(Error::InvalidTzString("invalid offset second"));
-  }
-
-  Ok(sign * (hour * 3600 + minute * 60 + second))
+/// Clock-field grammar for POSIX UTC offsets and daylight-saving transitions.
+#[derive(Clone, Copy)]
+enum TimeField {
+  /// A signed displacement strictly smaller than one day.
+  Offset,
+  /// A standard unsigned transition time through hour 24.
+  Transition,
+  /// A `TZif` extension permitting signed transition times through hour 167.
+  ExtendedTransition,
 }
 
-/// Parse transition rule time
-fn parse_rule_time(cursor: &mut Cursor) -> Result<i32, Error> {
-  let (hour, minute, second) = parse_hhmmss(cursor)?;
-
-  if !(0..=24).contains(&hour) {
-    return Err(Error::InvalidTzString("invalid day time hour"));
+impl TimeField {
+  /// Read the optional sign and decimal clock fields, preserving the component-specific errors.
+  fn read(self, cursor: &mut Cursor<'_>) -> Result<i32, ZoneError> {
+    let negative = match (self, cursor.peek()) {
+      (Self::Transition, _) => false,
+      (_, Some(&marker @ (b'-' | b'+'))) => {
+        cursor.skip(1)?;
+        marker == b'-'
+      }
+      _ => false,
+    };
+    let (hour, minute, second) = parse_hhmmss(cursor)?;
+    let (max_hour, hour_error, minute_error, second_error) = match self {
+      Self::Offset => (23, "invalid offset hour", "invalid offset minute", "invalid offset second"),
+      Self::Transition | Self::ExtendedTransition => {
+        let limit = if matches!(self, Self::Transition) { 24 } else { 167 };
+        (limit, "invalid day time hour", "invalid day time minute", "invalid day time second")
+      }
+    };
+    if hour > max_hour {
+      return Err(ZoneError::InvalidTzString(hour_error));
+    }
+    if minute > 59 {
+      return Err(ZoneError::InvalidTzString(minute_error));
+    }
+    if second > 59 {
+      return Err(ZoneError::InvalidTzString(second_error));
+    }
+    // read_int consumes ASCII digits. Even the extended hour limit fits in signed seconds.
+    let magnitude = hour
+      .saturating_mul(3600)
+      .saturating_add(minute.saturating_mul(60))
+      .saturating_add(second);
+    Ok(if negative {
+      magnitude.saturating_neg()
+    } else {
+      magnitude
+    })
   }
-  if !(0..=59).contains(&minute) {
-    return Err(Error::InvalidTzString("invalid day time minute"));
-  }
-  if !(0..=59).contains(&second) {
-    return Err(Error::InvalidTzString("invalid day time second"));
-  }
-
-  Ok(hour * 3600 + minute * 60 + second)
-}
-
-/// Parse transition rule time with TZ string extensions
-fn parse_rule_time_extended(cursor: &mut Cursor) -> Result<i32, Error> {
-  let (sign, hour, minute, second) = parse_signed_hhmmss(cursor)?;
-
-  if !(-167..=167).contains(&hour) {
-    return Err(Error::InvalidTzString("invalid day time hour"));
-  }
-  if !(0..=59).contains(&minute) {
-    return Err(Error::InvalidTzString("invalid day time minute"));
-  }
-  if !(0..=59).contains(&second) {
-    return Err(Error::InvalidTzString("invalid day time second"));
-  }
-
-  Ok(sign * (hour * 3600 + minute * 60 + second))
 }
 
 /// Parse hours, minutes and seconds
-fn parse_hhmmss(cursor: &mut Cursor) -> Result<(i32, i32, i32), Error> {
+#[allow(
+  clippy::single_call_fn,
+  reason = "separates optional colon-delimited clock syntax from the offset and transition range policies"
+)]
+fn parse_hhmmss(cursor: &mut Cursor<'_>) -> Result<(i32, i32, i32), ZoneError> {
   let hour = cursor.read_int()?;
 
   let mut minute = 0;
   let mut second = 0;
 
-  if cursor.read_optional_tag(b":")? {
+  if cursor.read_optional_tag(b":") {
     minute = cursor.read_int()?;
 
-    if cursor.read_optional_tag(b":")? {
+    if cursor.read_optional_tag(b":") {
       second = cursor.read_int()?;
     }
   }
 
   Ok((hour, minute, second))
-}
-
-/// Parse signed hours, minutes and seconds
-fn parse_signed_hhmmss(cursor: &mut Cursor) -> Result<(i32, i32, i32, i32), Error> {
-  let mut sign = 1;
-  if let Some(&c) = cursor.peek() {
-    if c == b'+' || c == b'-' {
-      cursor.read_exact(1)?;
-      if c == b'-' {
-        sign = -1;
-      }
-    }
-  }
-
-  let (hour, minute, second) = parse_hhmmss(cursor)?;
-  Ok((sign, hour, minute, second))
 }
 
 /// Transition rule day
@@ -416,581 +291,613 @@ enum RuleDay {
 
 impl RuleDay {
   /// Parse transition rule
-  fn parse(cursor: &mut Cursor, use_string_extensions: bool) -> Result<(Self, i32), Error> {
-    let date = match cursor.peek() {
+  fn parse(cursor: &mut Cursor<'_>, use_string_extensions: bool) -> Result<(Self, i32), ZoneError> {
+    let rule_day = match cursor.peek().copied() {
       Some(b'M') => {
-        cursor.read_exact(1)?;
+        cursor.read_tag(b"M")?;
         let month = cursor.read_int()?;
         cursor.read_tag(b".")?;
         let week = cursor.read_int()?;
         cursor.read_tag(b".")?;
         let week_day = cursor.read_int()?;
-        RuleDay::month_weekday(month, week, week_day)?
+        Self::month_weekday(month, week, week_day)?
       }
       Some(b'J') => {
-        cursor.read_exact(1)?;
-        RuleDay::julian_1(cursor.read_int()?)?
+        cursor.read_tag(b"J")?;
+        Self::julian_1(cursor.read_int()?)?
       }
-      _ => RuleDay::julian_0(cursor.read_int()?)?,
+      Some(_) | None => Self::julian_0(cursor.read_int()?)?,
     };
 
-    Ok((date, match (cursor.read_optional_tag(b"/")?, use_string_extensions) {
+    Ok((rule_day, match (cursor.read_optional_tag(b"/"), use_string_extensions) {
       (false, _) => 2 * 3600,
-      (true, true) => parse_rule_time_extended(cursor)?,
-      (true, false) => parse_rule_time(cursor)?,
+      (true, true) => TimeField::ExtendedTransition.read(cursor)?,
+      (true, false) => TimeField::Transition.read(cursor)?,
     }))
   }
 
   /// Construct a transition rule day represented by a Julian day in `[1, 365]`, without taking
   /// occasional Feb 29 into account, which is not referenceable
-  fn julian_1(julian_day_1: u16) -> Result<Self, Error> {
+  #[allow(
+    clippy::single_call_fn,
+    reason = "names the validated one-based POSIX rule form that deliberately skips February 29"
+  )]
+  fn julian_1(julian_day_1: u16) -> Result<Self, ZoneError> {
     if !(1..=365).contains(&julian_day_1) {
-      return Err(Error::TransitionRule("invalid rule day julian day"));
+      return Err(ZoneError::TransitionRule("invalid rule day julian day"));
     }
 
-    Ok(RuleDay::Julian1WithoutLeap(julian_day_1))
+    Ok(Self::Julian1WithoutLeap(julian_day_1))
   }
 
   /// Construct a transition rule day represented by a zero-based Julian day in `[0, 365]`, taking
   /// occasional Feb 29 into account
-  const fn julian_0(julian_day_0: u16) -> Result<Self, Error> {
+  #[allow(
+    clippy::single_call_fn,
+    reason = "names the validated zero-based POSIX rule form that includes February 29 when present"
+  )]
+  const fn julian_0(julian_day_0: u16) -> Result<Self, ZoneError> {
     if julian_day_0 > 365 {
-      return Err(Error::TransitionRule("invalid rule day julian day"));
+      return Err(ZoneError::TransitionRule("invalid rule day julian day"));
     }
 
-    Ok(RuleDay::Julian0WithLeap(julian_day_0))
+    Ok(Self::Julian0WithLeap(julian_day_0))
   }
 
   /// Construct a transition rule day represented by a month, a month week and a week day
-  fn month_weekday(month: u8, week: u8, week_day: u8) -> Result<Self, Error> {
+  #[allow(
+    clippy::single_call_fn,
+    reason = "validates month, occurrence and weekday together before creating a recurring POSIX transition day"
+  )]
+  fn month_weekday(month: u8, week: u8, week_day: u8) -> Result<Self, ZoneError> {
     if !(1..=12).contains(&month) {
-      return Err(Error::TransitionRule("invalid rule day month"));
+      return Err(ZoneError::TransitionRule("invalid rule day month"));
     }
 
     if !(1..=5).contains(&week) {
-      return Err(Error::TransitionRule("invalid rule day week"));
+      return Err(ZoneError::TransitionRule("invalid rule day week"));
     }
 
     if week_day > 6 {
-      return Err(Error::TransitionRule("invalid rule day week day"));
+      return Err(ZoneError::TransitionRule("invalid rule day week day"));
     }
 
-    Ok(RuleDay::MonthWeekday {
+    Ok(Self::MonthWeekday {
       month,
       week,
       week_day,
     })
   }
 
-  /// Get the transition date for the provided year
-  ///
-  /// ## Outputs
-  ///
-  /// * `month`: Month in `[1, 12]`
-  /// * `month_day`: Day of the month in `[1, 31]`
-  fn transition_date(&self, year: i32) -> (usize, i64) {
-    match *self {
-      RuleDay::Julian1WithoutLeap(year_day) => {
-        let year_day = year_day as i64;
-
-        let month = match CUMUL_DAY_IN_MONTHS_NORMAL_YEAR.binary_search(&(year_day - 1)) {
-          Ok(x) => x + 1,
-          Err(x) => x,
-        };
-
-        let month_day = year_day - CUMUL_DAY_IN_MONTHS_NORMAL_YEAR[month - 1];
-
-        (month, month_day)
+  /// Resolve the rule in Gregorian years 0 through 400. Year 400 can occur when zero-based day 365
+  /// spills into January.
+  fn date_in_cycle(self, year: i32) -> Result<NaiveDate, ZoneError> {
+    let representative = year.rem_euclid(400);
+    let january = NaiveDate::from_yo_opt(representative, 1).ok_or(ZoneError::TransitionRule("invalid Gregorian cycle year"))?;
+    match self {
+      Self::Julian1WithoutLeap(ordinal) => {
+        let leap_day = january.leap_year() && ordinal >= 60;
+        NaiveDate::from_yo_opt(representative, u32::from(ordinal).saturating_add(u32::from(leap_day)))
       }
-      RuleDay::Julian0WithLeap(year_day) => {
-        let leap = is_leap_year(year) as i64;
-
-        let cumul_day_in_months = [
-          0,
-          31,
-          59 + leap,
-          90 + leap,
-          120 + leap,
-          151 + leap,
-          181 + leap,
-          212 + leap,
-          243 + leap,
-          273 + leap,
-          304 + leap,
-          334 + leap,
-        ];
-
-        let year_day = year_day as i64;
-
-        let month = match cumul_day_in_months.binary_search(&year_day) {
-          Ok(x) => x + 1,
-          Err(x) => x,
-        };
-
-        let month_day = 1 + year_day - cumul_day_in_months[month - 1];
-
-        (month, month_day)
-      }
-      RuleDay::MonthWeekday {
-        month: rule_month,
+      Self::Julian0WithLeap(ordinal) => january.checked_add_days(Days::new(u64::from(ordinal))),
+      Self::MonthWeekday {
+        month,
         week,
         week_day,
-      } => {
-        let leap = is_leap_year(year) as i64;
-
-        let month = rule_month as usize;
-
-        let mut day_in_month = DAY_IN_MONTHS_NORMAL_YEAR[month - 1];
-        if month == 2 {
-          day_in_month += leap;
-        }
-
-        let week_day_of_first_month_day = (4 + days_since_unix_epoch(year, month, 1)).rem_euclid(DAYS_PER_WEEK);
-        let first_week_day_occurrence_in_month = 1 + (week_day as i64 - week_day_of_first_month_day).rem_euclid(DAYS_PER_WEEK);
-
-        let mut month_day = first_week_day_occurrence_in_month + (week as i64 - 1) * DAYS_PER_WEEK;
-        if month_day > day_in_month {
-          month_day -= DAYS_PER_WEEK
-        }
-
-        (month, month_day)
-      }
+      } => weekday_in_transition_month(representative, u32::from(month), week, week_day),
     }
+    .ok_or(ZoneError::TransitionRule("invalid calendar transition day"))
   }
 
-  /// Returns the UTC Unix time in seconds associated to the transition date for the provided year
-  fn unix_time(&self, year: i32, day_time_in_utc: i64) -> i64 {
-    let (month, month_day) = self.transition_date(year);
-    days_since_unix_epoch(year, month, month_day) * SECONDS_PER_DAY + day_time_in_utc
+  /// Convert a rule date to Unix seconds, including clocks before midnight or on the following day.
+  fn unix_time(self, year: i32, day_time_in_utc: i64) -> Result<i64, ZoneError> {
+    let representative = self.date_in_cycle(year)?;
+    let cycles = i64::from(year.div_euclid(400));
+    let epoch_day = cycles
+      .saturating_mul(GREGORIAN_CYCLE_DAYS)
+      .saturating_add(i64::from(representative.to_epoch_days()));
+    epoch_day
+      .checked_mul(SECONDS_PER_DAY)
+      .and_then(|midnight| midnight.checked_add(day_time_in_utc))
+      .ok_or(ZoneError::OutOfRange("out of range operation"))
   }
 }
 
-/// UTC date time exprimed in the [proleptic gregorian calendar](https://en.wikipedia.org/wiki/Proleptic_Gregorian_calendar)
-#[derive(Debug, Copy, Clone, Eq, PartialEq, Ord, PartialOrd)]
-pub(crate) struct UtcDateTime {
-  /// Year
-  pub(crate) year:      i32,
-  /// Month in `[1, 12]`
-  pub(crate) month:     u8,
-  /// Day of the month in `[1, 31]`
-  pub(crate) month_day: u8,
-  /// Hours since midnight in `[0, 23]`
-  pub(crate) hour:      u8,
-  /// Minutes in `[0, 59]`
-  pub(crate) minute:    u8,
-  /// Seconds in `[0, 60]`, with a possible leap second
-  pub(crate) second:    u8,
-}
+/// Maximum span of an extended POSIX transition clock.
+const SECONDS_PER_WEEK: u32 = 604_800;
+/// Seconds from the Unix epoch to the Gregorian cycle boundary on March 1, 2000.
+const MARCH_2000: i64 = 951_868_800;
+/// Gregorian leap years and weekdays repeat after 146,097 days.
+const GREGORIAN_CYCLE_DAYS: i64 = 146_097;
 
-impl UtcDateTime {
-  /// Construct a UTC date time from a Unix time in seconds and nanoseconds
-  pub(crate) fn from_timespec(unix_time: i64) -> Result<Self, Error> {
-    let seconds = match unix_time.checked_sub(UNIX_OFFSET_SECS) {
-      Some(seconds) => seconds,
-      None => return Err(Error::OutOfRange("out of range operation")),
-    };
-
-    let mut remaining_days = seconds / SECONDS_PER_DAY;
-    let mut remaining_seconds = seconds % SECONDS_PER_DAY;
-    if remaining_seconds < 0 {
-      remaining_seconds += SECONDS_PER_DAY;
-      remaining_days -= 1;
-    }
-
-    let mut cycles_400_years = remaining_days / DAYS_PER_400_YEARS;
-    remaining_days %= DAYS_PER_400_YEARS;
-    if remaining_days < 0 {
-      remaining_days += DAYS_PER_400_YEARS;
-      cycles_400_years -= 1;
-    }
-
-    let cycles_100_years = Ord::min(remaining_days / DAYS_PER_100_YEARS, 3);
-    remaining_days -= cycles_100_years * DAYS_PER_100_YEARS;
-
-    let cycles_4_years = Ord::min(remaining_days / DAYS_PER_4_YEARS, 24);
-    remaining_days -= cycles_4_years * DAYS_PER_4_YEARS;
-
-    let remaining_years = Ord::min(remaining_days / DAYS_PER_NORMAL_YEAR, 3);
-    remaining_days -= remaining_years * DAYS_PER_NORMAL_YEAR;
-
-    let mut year = OFFSET_YEAR + remaining_years + cycles_4_years * 4 + cycles_100_years * 100 + cycles_400_years * 400;
-
-    let mut month = 0;
-    while month < DAY_IN_MONTHS_LEAP_YEAR_FROM_MARCH.len() {
-      let days = DAY_IN_MONTHS_LEAP_YEAR_FROM_MARCH[month];
-      if remaining_days < days {
-        break;
-      }
-      remaining_days -= days;
-      month += 1;
-    }
-    month += 2;
-
-    if month >= MONTHS_PER_YEAR as usize {
-      month -= MONTHS_PER_YEAR as usize;
-      year += 1;
-    }
-    month += 1;
-
-    let month_day = 1 + remaining_days;
-
-    let hour = remaining_seconds / SECONDS_PER_HOUR;
-    let minute = (remaining_seconds / SECONDS_PER_MINUTE) % MINUTES_PER_HOUR;
-    let second = remaining_seconds % SECONDS_PER_MINUTE;
-
-    let year = match year >= i32::MIN as i64 && year <= i32::MAX as i64 {
-      true => year as i32,
-      false => return Err(Error::OutOfRange("i64 is out of range for i32")),
-    };
-
-    Ok(Self {
-      year,
-      month: month as u8,
-      month_day: month_day as u8,
-      hour: hour as u8,
-      minute: minute as u8,
-      second: second as u8,
-    })
-  }
-}
-
-/// Number of nanoseconds in one second
-const NANOSECONDS_PER_SECOND: u32 = 1_000_000_000;
-/// Number of seconds in one minute
-const SECONDS_PER_MINUTE: i64 = 60;
-/// Number of seconds in one hour
-const SECONDS_PER_HOUR: i64 = 3600;
-/// Number of minutes in one hour
-const MINUTES_PER_HOUR: i64 = 60;
-/// Number of months in one year
-const MONTHS_PER_YEAR: i64 = 12;
-/// Number of days in a normal year
-const DAYS_PER_NORMAL_YEAR: i64 = 365;
-/// Number of days in 4 years (including 1 leap year)
-const DAYS_PER_4_YEARS: i64 = DAYS_PER_NORMAL_YEAR * 4 + 1;
-/// Number of days in 100 years (including 24 leap years)
-const DAYS_PER_100_YEARS: i64 = DAYS_PER_NORMAL_YEAR * 100 + 24;
-/// Number of days in 400 years (including 97 leap years)
-const DAYS_PER_400_YEARS: i64 = DAYS_PER_NORMAL_YEAR * 400 + 97;
-/// Unix time at `2000-03-01T00:00:00Z` (Wednesday)
-const UNIX_OFFSET_SECS: i64 = 951868800;
-/// Offset year
-const OFFSET_YEAR: i64 = 2000;
-/// Month days in a leap year from March
-const DAY_IN_MONTHS_LEAP_YEAR_FROM_MARCH: [i64; 12] = [31, 30, 31, 30, 31, 31, 30, 31, 30, 31, 31, 29];
-
-/// Compute the number of days since Unix epoch (`1970-01-01T00:00:00Z`).
-///
-/// ## Inputs
-///
-/// * `year`: Year
-/// * `month`: Month in `[1, 12]`
-/// * `month_day`: Day of the month in `[1, 31]`
-pub(crate) const fn days_since_unix_epoch(year: i32, month: usize, month_day: i64) -> i64 {
-  let is_leap_year = is_leap_year(year);
-
-  let year = year as i64;
-
-  let mut result = (year - 1970) * 365;
-
-  if year >= 1970 {
-    result += (year - 1968) / 4;
-    result -= (year - 1900) / 100;
-    result += (year - 1600) / 400;
-
-    if is_leap_year && month < 3 {
-      result -= 1;
-    }
-  } else {
-    result += (year - 1972) / 4;
-    result -= (year - 2000) / 100;
-    result += (year - 2000) / 400;
-
-    if is_leap_year && month >= 3 {
-      result += 1;
-    }
-  }
-
-  result += CUMUL_DAY_IN_MONTHS_NORMAL_YEAR[month - 1] + month_day - 1;
-
-  result
-}
-
-/// Check if a year is a leap year
-pub(crate) const fn is_leap_year(year: i32) -> bool {
-  year % 400 == 0 || (year % 4 == 0 && year % 100 != 0)
+/// Resolve the UTC year of a POSIX timestamp across the full signed 32-bit year domain.
+/// Fold into one representable 400-year cycle so Chrono's calendar owns the leap-year arithmetic.
+#[allow(
+  clippy::single_call_fn,
+  reason = "isolates the Gregorian-cycle folding needed to resolve UTC years outside the packed calendar range"
+)]
+fn utc_year(unix_time: i64) -> Result<i32, ZoneError> {
+  // Whole days span only about 47 bits, even for the two extreme Unix seconds.
+  let epoch_day = MARCH_2000.div_euclid(SECONDS_PER_DAY);
+  let days = unix_time.div_euclid(SECONDS_PER_DAY).saturating_sub(epoch_day);
+  let representative_day = epoch_day.saturating_add(days.rem_euclid(GREGORIAN_CYCLE_DAYS));
+  let representative = i32::try_from(representative_day)
+    .ok()
+    .and_then(NaiveDate::from_epoch_days)
+    .ok_or(ZoneError::OutOfRange("invalid Gregorian cycle day"))?;
+  let cycles = days.div_euclid(GREGORIAN_CYCLE_DAYS);
+  let year = cycles.saturating_mul(400).saturating_add(i64::from(representative.year()));
+  i32::try_from(year).map_err(|source| ZoneError::YearRange {
+    year,
+    source,
+  })
 }
 
 #[cfg(test)]
 mod tests {
-  use super::super::Error;
   use super::super::TimeZone;
+  use super::super::ZoneError;
   use super::super::timezone::Transition;
   use super::AlternateTime;
   use super::LocalTimeType;
   use super::RuleDay;
   use super::TransitionRule;
+  use crate::Datelike as _;
+
+  /// Input, required diagnostic and the complete POSIX rule result.
+  type RejectedRule = (&'static str, &'static str, Result<TransitionRule, ZoneError>);
 
   #[test]
-  fn test_quoted() -> Result<(), Error> {
-    let transition_rule = TransitionRule::from_tz_string(b"<-03>+3<+03>-3,J1,J365", false)?;
-    assert_eq!(
-      transition_rule,
-      AlternateTime::new(
-        LocalTimeType::new(-10800, false, Some(b"-03"))?,
-        LocalTimeType::new(10800, true, Some(b"+03"))?,
-        RuleDay::julian_1(1)?,
-        7200,
-        RuleDay::julian_1(365)?,
-        7200,
-      )?
-      .into()
+  fn rejects_invalid_components_of_posix_offsets_and_transition_rules() -> crate::PredicateTest<[RejectedRule; 9]> {
+    let rules = [
+      ("STD1:60:00", "invalid offset minute"),
+      ("STD1:00:60", "invalid offset second"),
+      ("STD0DST,M3.1.0/2:60:00,M10.5.0/2", "invalid day time minute"),
+      ("STD0DST,M3.1.0/2:00:60,M10.5.0/2", "invalid day time second"),
+      ("STD0DST,J0/2,J300/2", "invalid rule day julian day"),
+      ("STD0DST,366/2,300/2", "invalid rule day julian day"),
+      ("STD0DST,M13.1.0/2,M10.5.0/2", "invalid rule day month"),
+      ("STD0DST,M3.0.0/2,M10.5.0/2", "invalid rule day week"),
+      ("STD0DST,M3.1.7/2,M10.5.0/2", "invalid rule day week day"),
+    ];
+    strict_test_support::ensure_that(
+      rules.map(|(source, expected)| (source, expected, TransitionRule::from_tz_string(source.as_bytes(), false))),
+      "invalid clock and recurrence fields report their respective grammar errors",
+      |results| {
+        results.iter().all(|&(source, expected, ref result)| match *result {
+          Err(ZoneError::InvalidTzString(reason)) if source.contains(':') => reason == expected,
+          Err(ZoneError::TransitionRule(reason)) => reason == expected,
+          _ => false,
+        })
+      },
+    )
+    .map(drop)
+    .map_err(Box::new)
+  }
+
+  /// Full-range timestamps and their independently known UTC years or range failures.
+  type YearRead = (i64, Option<i32>, Result<i32, ZoneError>);
+
+  #[test]
+  fn utc_year_repeats_gregorian_cycles_beyond_the_public_date_range() -> crate::PredicateTest<[YearRead; 9]> {
+    let cases = [
+      (-1, Some(1969)),
+      (0, Some(1970)),
+      (946_684_799, Some(1999)),
+      (951_868_799, Some(2000)),
+      (951_868_800, Some(2000)),
+      (12_622_780_800_000_000, Some(400_001_970)),
+      (-12_622_780_800_000_000, Some(-399_998_030)),
+      (i64::MIN, None),
+      (i64::MAX, None),
+    ]
+    .map(|(sample, expected)| (sample, expected, super::utc_year(sample)));
+    strict_test_support::ensure_that(
+      cases,
+      "timezone rules retain the UTC year throughout the signed year domain",
+      |rows| {
+        rows
+          .iter()
+          .all(|&(second, expected, ref observed)| match (expected, observed.as_ref()) {
+            (Some(year), Ok(actual)) => *actual == year,
+            (
+              None,
+              Err(&ZoneError::YearRange {
+                year, ..
+              }),
+            ) => (second == i64::MIN && year < i64::from(i32::MIN)) || (second == i64::MAX && year > i64::from(i32::MAX)),
+            _ => false,
+          })
+      },
+    )
+    .map(drop)
+    .map_err(Box::new)
+  }
+
+  /// Original input, whether it requires extended clocks, expected rule and both parser results.
+  type RuleSample = (
+    &'static [u8],
+    bool,
+    Result<TransitionRule, ZoneError>,
+    [Result<TransitionRule, ZoneError>; 2],
+  );
+
+  #[test]
+  fn posix_rule_parsers_preserve_designations_offsets_and_transition_clocks() -> crate::PredicateTest<[RuleSample; 5]> {
+    use RuleDay::Julian0WithLeap;
+    use RuleDay::Julian1WithoutLeap;
+    use RuleDay::MonthWeekday;
+    let weekday = |month, week, week_day| MonthWeekday {
+      month,
+      week,
+      week_day,
+    };
+    let cases = [
+      (
+        b"<-03>+3<+03>-3,J1,J365".as_slice(),
+        false,
+        (b"-03".as_slice(), -10_800),
+        (b"+03".as_slice(), 10_800),
+        (Julian1WithoutLeap(1), 7200),
+        (Julian1WithoutLeap(365), 7200),
+      ),
+      (
+        b"NZST-12:00:00NZDT-13:00:00,M10.1.0/02:00:00,M3.3.0/02:00:00",
+        false,
+        (b"NZST", 43_200),
+        (b"NZDT", 46_800),
+        (weekday(10, 1, 0), 7200),
+        (weekday(3, 3, 0), 7200),
+      ),
+      (
+        b"IST-1GMT0,M10.5.0,M3.5.0/1",
+        false,
+        (b"IST", 3600),
+        (b"GMT", 0),
+        (weekday(10, 5, 0), 7200),
+        (weekday(3, 5, 0), 3600),
+      ),
+      (
+        b"<-03>3<-02>,M3.5.0/-2,M10.5.0/-1",
+        true,
+        (b"-03", -10_800),
+        (b"-02", -7200),
+        (weekday(3, 5, 0), -7200),
+        (weekday(10, 5, 0), -3600),
+      ),
+      (
+        b"EST5EDT,0/0,J365/25",
+        true,
+        (b"EST", -18_000),
+        (b"EDT", -14_400),
+        (Julian0WithLeap(0), 0),
+        (Julian1WithoutLeap(365), 90_000),
+      ),
+    ];
+    let samples = cases.map(
+      |(text, extended_only, (standard, winter), (daylight, summer), (dst_start, dst_start_time), (dst_end, dst_end_time))| {
+        let expected = LocalTimeType::new(winter, false, Some(standard)).and_then(|std| {
+          Ok(TransitionRule::Alternate(AlternateTime {
+            std,
+            dst: LocalTimeType::new(summer, true, Some(daylight))?,
+            dst_start,
+            dst_start_time,
+            dst_end,
+            dst_end_time,
+          }))
+        });
+        (
+          text,
+          extended_only,
+          expected,
+          [false, true].map(|extensions| TransitionRule::from_tz_string(text, extensions)),
+        )
+      },
     );
-    Ok(())
+    let recognizes_rule = |&(_, extended_only, ref expected, [ref strict, ref extended]): &RuleSample| {
+      let Ok(wanted) = expected.as_ref() else { return false };
+      extended.as_ref().is_ok_and(|rule| rule == wanted)
+        && if extended_only {
+          strict.is_err()
+        } else {
+          strict.as_ref().is_ok_and(|rule| rule == wanted)
+        }
+    };
+    strict_test_support::ensure_that(
+      samples,
+      "both modes preserve seasonal definitions and enforce their transition-hour grammar",
+      |rows| rows.iter().all(recognizes_rule),
+    )
+    .map(drop)
+    .map_err(Box::new)
   }
 
+  /// POSIX text, the expected displacement when valid, and the complete parser result.
+  type FixedRuleSample = (&'static [u8], Option<i32>, Result<TransitionRule, ZoneError>);
+
   #[test]
-  fn test_full() -> Result<(), Error> {
-    let tz_string = b"NZST-12:00:00NZDT-13:00:00,M10.1.0/02:00:00,M3.3.0/02:00:00";
-    let transition_rule = TransitionRule::from_tz_string(tz_string, false)?;
-    assert_eq!(
-      transition_rule,
-      AlternateTime::new(
-        LocalTimeType::new(43200, false, Some(b"NZST"))?,
-        LocalTimeType::new(46800, true, Some(b"NZDT"))?,
-        RuleDay::month_weekday(10, 1, 0)?,
-        7200,
-        RuleDay::month_weekday(3, 3, 0)?,
-        7200,
-      )?
-      .into()
-    );
-    Ok(())
+  fn test_invalid_offset_hour() -> crate::PredicateTest<[FixedRuleSample; 4]> {
+    let cases = [
+      (b"FOO24".as_slice(), None),
+      (b"FOO+24", None),
+      (b"FOO-24", None),
+      (b"FOO23:59:59", Some(-86_399)),
+    ];
+    let results = cases.map(|(text, expected)| (text, expected, TransitionRule::from_tz_string(text, false)));
+    strict_test_support::ensure_that(results, "a fixed offset is strictly less than twenty-four hours", |rows| {
+      rows.iter().all(|&(_, expected, ref rule)| match (expected, rule.as_ref()) {
+        (Some(seconds), Ok(&TransitionRule::Fixed(fixed))) => seconds == fixed.offset(),
+        (None, Err(&ZoneError::InvalidTzString("invalid offset hour"))) => true,
+        _ => false,
+      })
+    })
+    .map(drop)
+    .map_err(Box::new)
   }
 
-  #[test]
-  fn test_negative_dst() -> Result<(), Error> {
-    let tz_string = b"IST-1GMT0,M10.5.0,M3.5.0/1";
-    let transition_rule = TransitionRule::from_tz_string(tz_string, false)?;
-    assert_eq!(
-      transition_rule,
-      AlternateTime::new(
-        LocalTimeType::new(3600, false, Some(b"IST"))?,
-        LocalTimeType::new(0, true, Some(b"GMT"))?,
-        RuleDay::month_weekday(10, 5, 0)?,
-        7200,
-        RuleDay::month_weekday(3, 5, 0)?,
-        3600,
-      )?
-      .into()
-    );
-    Ok(())
-  }
+  /// Decoded v3 records, independently constructed rule, and a reading using a footer-only offset.
+  type FooterReading = (
+    Result<TimeZone, ZoneError>,
+    Result<TimeZone, ZoneError>,
+    Option<Result<crate::MappedLocalTime<LocalTimeType>, ZoneError>>,
+  );
 
   #[test]
-  fn test_negative_hour() -> Result<(), Error> {
-    let tz_string = b"<-03>3<-02>,M3.5.0/-2,M10.5.0/-1";
-    assert!(TransitionRule::from_tz_string(tz_string, false).is_err());
-
-    assert_eq!(
-      TransitionRule::from_tz_string(tz_string, true)?,
-      AlternateTime::new(
-        LocalTimeType::new(-10800, false, Some(b"-03"))?,
-        LocalTimeType::new(-7200, true, Some(b"-02"))?,
-        RuleDay::month_weekday(3, 5, 0)?,
-        -7200,
-        RuleDay::month_weekday(10, 5, 0)?,
-        -3600,
-      )?
-      .into()
-    );
-    Ok(())
-  }
-
-  #[test]
-  fn test_invalid_offset_hour() {
-    // An offset of 24 hours does not fit in a `FixedOffset` and must be rejected.
-    assert!(TransitionRule::from_tz_string(b"FOO24", false).is_err());
-    assert!(TransitionRule::from_tz_string(b"FOO+24", false).is_err());
-    assert!(TransitionRule::from_tz_string(b"FOO-24", false).is_err());
-    // The maximum valid offset is 23:59:59.
-    assert!(TransitionRule::from_tz_string(b"FOO23:59:59", false).is_ok());
-  }
-
-  #[test]
-  fn test_all_year_dst() -> Result<(), Error> {
-    let tz_string = b"EST5EDT,0/0,J365/25";
-    assert!(TransitionRule::from_tz_string(tz_string, false).is_err());
-
-    assert_eq!(
-      TransitionRule::from_tz_string(tz_string, true)?,
-      AlternateTime::new(
-        LocalTimeType::new(-18000, false, Some(b"EST"))?,
-        LocalTimeType::new(-14400, true, Some(b"EDT"))?,
-        RuleDay::julian_0(0)?,
-        0,
-        RuleDay::julian_1(365)?,
-        90000,
-      )?
-      .into()
-    );
-    Ok(())
-  }
-
-  #[test]
-  fn test_v3_file() -> Result<(), Error> {
+  fn test_v3_file() -> Result<(), Box<strict_test_support::PredicateFailure<FooterReading>>> {
     let bytes = b"TZif3\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x01\0\0\0\x04\0\0\x1c\x20\0\0IST\0TZif3\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x01\0\0\0\x01\0\0\0\0\0\0\0\x01\0\0\0\x01\0\0\0\x04\0\0\0\0\x7f\xe8\x17\x80\0\0\0\x1c\x20\0\0IST\0\x01\x01\x0aIST-2IDT,M3.4.4/26,M10.5.0\x0a";
+    let decoded = TimeZone::from_tz_data(bytes);
+    let expected = (|| {
+      TimeZone::new(
+        vec![Transition::new(2_145_916_800, 0)],
+        vec![LocalTimeType::new(7200, false, Some(b"IST"))?],
+        Vec::new(),
+        Some(&TransitionRule::from(AlternateTime::new(
+          &LocalTimeType::new(7200, false, Some(b"IST"))?,
+          &LocalTimeType::new(10800, true, Some(b"IDT"))?,
+          RuleDay::month_weekday(3, 4, 4)?,
+          93_600,
+          RuleDay::month_weekday(10, 5, 0)?,
+          7200,
+        )?)),
+      )
+    })();
+    let july = crate::NaiveDate::from_ymd_opt(2040, 7, 1).and_then(|day| day.and_hms_opt(12, 0, 0));
+    let offset = july
+      .zip(decoded.as_ref().ok())
+      .map(|(wall, rules)| rules.find_local_time_type_from_local(wall));
+    strict_test_support::ensure_that((decoded,expected,offset),"the extended v3 footer supplies summer time beyond the final recorded transition", |readings| {
+      matches!(readings,(Ok(actual),Ok(wanted),Some(Ok(crate::MappedLocalTime::Single(active)))) if actual == wanted && active.offset() == 10_800)
+    }).map(drop).map_err(Box::new)
+  }
 
-    let time_zone = TimeZone::from_tz_data(bytes)?;
+  /// Parsed rule, Gregorian year, expected month/day and Unix noon, and both native rule
+  /// computations.
+  type TransitionDayRead = (
+    Result<RuleDay, ZoneError>,
+    i32,
+    (u32, u32, i64),
+    Option<Result<crate::NaiveDate, ZoneError>>,
+    Option<Result<i64, ZoneError>>,
+  );
 
-    let time_zone_result = TimeZone::new(
-      vec![Transition::new(2145916800, 0)],
-      vec![LocalTimeType::new(7200, false, Some(b"IST"))?],
-      Vec::new(),
-      Some(TransitionRule::from(AlternateTime::new(
-        LocalTimeType::new(7200, false, Some(b"IST"))?,
-        LocalTimeType::new(10800, true, Some(b"IDT"))?,
-        RuleDay::month_weekday(3, 4, 4)?,
-        93600,
-        RuleDay::month_weekday(10, 5, 0)?,
-        7200,
-      )?)),
-    )?;
+  /// A wall-clock sample, expected offset or gap, and the native rule lookup.
+  type SameMonthReading = (
+    Option<crate::NaiveDateTime>,
+    Option<i32>,
+    Option<Result<crate::MappedLocalTime<LocalTimeType>, ZoneError>>,
+  );
 
-    assert_eq!(time_zone, time_zone_result);
+  /// Source timezone rule and the local observations inside and outside its seasonal interval.
+  type SameMonthSeason = (Result<TimeZone, ZoneError>, [SameMonthReading; 4]);
 
-    Ok(())
+  #[test]
+  fn orders_transitions_within_one_month_by_the_full_date() -> crate::PredicateTest<SameMonthSeason> {
+    let rule = TimeZone::local(Some("STD0DST,M3.1.0/2,M3.3.0/2"));
+    let readings = [
+      (1, 12, 0, Some(0)),
+      (3, 2, 30, None),
+      (10, 12, 0, Some(3600)),
+      (20, 12, 0, Some(0)),
+    ]
+    .map(|(day, hour, minute, expected)| {
+      let wall_time = crate::NaiveDate::from_ymd_opt(2024, 3, day).and_then(|calendar_day| calendar_day.and_hms_opt(hour, minute, 0));
+      let offset = wall_time
+        .zip(rule.as_ref().ok())
+        .map(|(wall, parsed)| parsed.find_local_time_type_from_local(wall));
+      (wall_time, expected, offset)
+    });
+    strict_test_support::ensure_that(
+      (rule, readings),
+      "the first and third Sundays delimit a March daylight-saving season",
+      |samples| {
+        samples.1.iter().all(|&(_, expected, ref observed)| match *observed {
+          Some(Ok(crate::MappedLocalTime::Single(zone))) => Some(zone.offset()) == expected,
+          Some(Ok(crate::MappedLocalTime::None)) => expected.is_none(),
+          _ => false,
+        })
+      },
+    )
+    .map(drop)
+    .map_err(Box::new)
   }
 
   #[test]
-  fn test_rule_day() -> Result<(), Error> {
-    let rule_day_j1 = RuleDay::julian_1(60)?;
-    assert_eq!(rule_day_j1.transition_date(2000), (3, 1));
-    assert_eq!(rule_day_j1.transition_date(2001), (3, 1));
-    assert_eq!(rule_day_j1.unix_time(2000, 43200), 951912000);
-
-    let rule_day_j0 = RuleDay::julian_0(59)?;
-    assert_eq!(rule_day_j0.transition_date(2000), (2, 29));
-    assert_eq!(rule_day_j0.transition_date(2001), (3, 1));
-    assert_eq!(rule_day_j0.unix_time(2000, 43200), 951825600);
-
-    let rule_day_mwd = RuleDay::month_weekday(2, 5, 2)?;
-    assert_eq!(rule_day_mwd.transition_date(2000), (2, 29));
-    assert_eq!(rule_day_mwd.transition_date(2001), (2, 27));
-    assert_eq!(rule_day_mwd.unix_time(2000, 43200), 951825600);
-    assert_eq!(rule_day_mwd.unix_time(2001, 43200), 983275200);
-
-    Ok(())
+  fn test_rule_day() -> crate::PredicateTest<[TransitionDayRead; 8]> {
+    let cases = [
+      (RuleDay::julian_1(60), 2000, (3, 1, 951_912_000)),
+      (RuleDay::julian_1(60), 2001, (3, 1, 983_448_000)),
+      (RuleDay::julian_0(59), 2000, (2, 29, 951_825_600)),
+      (RuleDay::julian_0(59), 2001, (3, 1, 983_448_000)),
+      (RuleDay::month_weekday(2, 5, 2), 2000, (2, 29, 951_825_600)),
+      (RuleDay::month_weekday(2, 5, 2), 2001, (2, 27, 983_275_200)),
+      (RuleDay::julian_0(365), 2000, (12, 31, 978_264_000)),
+      (RuleDay::julian_0(365), 2001, (1, 1, 1_009_886_400)),
+    ]
+    .map(|(rule, year, expected)| {
+      let calendar_day = rule.as_ref().ok().map(|defined| defined.date_in_cycle(year));
+      let noon = rule.as_ref().ok().map(|defined| defined.unix_time(year, 43_200));
+      (rule, year, expected, calendar_day, noon)
+    });
+    strict_test_support::ensure_that(
+      cases,
+      "Julian and recurring rules preserve their dates and Unix instants in leap and ordinary years",
+      |rows| {
+        rows.iter().all(|&(_, _, (month, day, stamp), ref calendar, ref noon)| {
+          matches!(*calendar, Some(Ok(reading)) if (reading.month(), reading.day()) == (month, day))
+            && matches!(*noon, Some(Ok(instant)) if instant == stamp)
+        })
+      },
+    )
+    .map(drop)
+    .map_err(Box::new)
   }
 
-  #[test]
-  fn test_transition_rule() -> Result<(), Error> {
-    let transition_rule_fixed = TransitionRule::from(LocalTimeType::new(-36000, false, None)?);
-    assert_eq!(transition_rule_fixed.find_local_time_type(0)?.offset(), -36000);
+  /// Expected and observed local time type at one UTC second.
+  type RuleReading = (i64, LocalTimeType, Result<LocalTimeType, ZoneError>);
 
-    let transition_rule_dst = TransitionRule::from(AlternateTime::new(
-      LocalTimeType::new(43200, false, Some(b"NZST"))?,
-      LocalTimeType::new(46800, true, Some(b"NZDT"))?,
-      RuleDay::month_weekday(10, 1, 0)?,
-      7200,
-      RuleDay::month_weekday(3, 3, 0)?,
-      7200,
-    )?);
-
-    assert_eq!(transition_rule_dst.find_local_time_type(953384399)?.offset(), 46800);
-    assert_eq!(transition_rule_dst.find_local_time_type(953384400)?.offset(), 43200);
-    assert_eq!(transition_rule_dst.find_local_time_type(970322399)?.offset(), 43200);
-    assert_eq!(transition_rule_dst.find_local_time_type(970322400)?.offset(), 46800);
-
-    let transition_rule_negative_dst = TransitionRule::from(AlternateTime::new(
-      LocalTimeType::new(3600, false, Some(b"IST"))?,
-      LocalTimeType::new(0, true, Some(b"GMT"))?,
-      RuleDay::month_weekday(10, 5, 0)?,
-      7200,
-      RuleDay::month_weekday(3, 5, 0)?,
-      3600,
-    )?);
-
-    assert_eq!(transition_rule_negative_dst.find_local_time_type(954032399)?.offset(), 0);
-    assert_eq!(transition_rule_negative_dst.find_local_time_type(954032400)?.offset(), 3600);
-    assert_eq!(transition_rule_negative_dst.find_local_time_type(972781199)?.offset(), 3600);
-    assert_eq!(transition_rule_negative_dst.find_local_time_type(972781200)?.offset(), 0);
-
-    let transition_rule_negative_time_1 = TransitionRule::from(AlternateTime::new(
-      LocalTimeType::new(0, false, None)?,
-      LocalTimeType::new(0, true, None)?,
-      RuleDay::julian_0(100)?,
-      0,
-      RuleDay::julian_0(101)?,
-      -86500,
-    )?);
-
-    assert!(transition_rule_negative_time_1.find_local_time_type(8639899)?.is_dst());
-    assert!(!transition_rule_negative_time_1.find_local_time_type(8639900)?.is_dst());
-    assert!(!transition_rule_negative_time_1.find_local_time_type(8639999)?.is_dst());
-    assert!(transition_rule_negative_time_1.find_local_time_type(8640000)?.is_dst());
-
-    let transition_rule_negative_time_2 = TransitionRule::from(AlternateTime::new(
-      LocalTimeType::new(-10800, false, Some(b"-03"))?,
-      LocalTimeType::new(-7200, true, Some(b"-02"))?,
-      RuleDay::month_weekday(3, 5, 0)?,
-      -7200,
-      RuleDay::month_weekday(10, 5, 0)?,
-      -3600,
-    )?);
-
-    assert_eq!(transition_rule_negative_time_2.find_local_time_type(954032399)?.offset(), -10800);
-    assert_eq!(transition_rule_negative_time_2.find_local_time_type(954032400)?.offset(), -7200);
-    assert_eq!(transition_rule_negative_time_2.find_local_time_type(972781199)?.offset(), -7200);
-    assert_eq!(transition_rule_negative_time_2.find_local_time_type(972781200)?.offset(), -10800);
-
-    let transition_rule_all_year_dst = TransitionRule::from(AlternateTime::new(
-      LocalTimeType::new(-18000, false, Some(b"EST"))?,
-      LocalTimeType::new(-14400, true, Some(b"EDT"))?,
-      RuleDay::julian_0(0)?,
-      0,
-      RuleDay::julian_1(365)?,
-      90000,
-    )?);
-
-    assert_eq!(transition_rule_all_year_dst.find_local_time_type(946702799)?.offset(), -14400);
-    assert_eq!(transition_rule_all_year_dst.find_local_time_type(946702800)?.offset(), -14400);
-
-    Ok(())
+  /// Retain the full local-time type selected on each side of a known UTC transition.
+  fn observe_rule(samples: &mut Vec<RuleReading>, rule: &TransitionRule, expected: &[(i64, LocalTimeType)]) {
+    samples.extend(
+      expected
+        .iter()
+        .map(|&(stamp, kind)| (stamp, kind, rule.find_local_time_type(stamp).copied())),
+    );
   }
 
+  /// Types on both sides of the season, transition clocks, and expected UTC lookups.
+  type SeasonCase<'a> = ([LocalTimeType; 2], (RuleDay, i32), (RuleDay, i32), &'a [(i64, LocalTimeType)]);
+
   #[test]
-  fn test_transition_rule_overflow() -> Result<(), Error> {
-    let transition_rule_1 = TransitionRule::from(AlternateTime::new(
-      LocalTimeType::new(-1, false, None)?,
-      LocalTimeType::new(-1, true, None)?,
-      RuleDay::julian_1(365)?,
-      0,
-      RuleDay::julian_1(1)?,
-      0,
-    )?);
+  fn test_transition_rule() -> crate::PredicateTest<Result<Vec<RuleReading>, ZoneError>> {
+    let readings = (|| {
+      let mut samples = Vec::new();
+      let fixed = LocalTimeType::new(-36_000, false, None)?;
+      observe_rule(&mut samples, &TransitionRule::from(fixed), &[(0, fixed)]);
 
-    let transition_rule_2 = TransitionRule::from(AlternateTime::new(
-      LocalTimeType::new(1, false, None)?,
-      LocalTimeType::new(1, true, None)?,
-      RuleDay::julian_1(365)?,
-      0,
-      RuleDay::julian_1(1)?,
-      0,
-    )?);
+      let standard = LocalTimeType::new(43_200, false, Some(b"NZST"))?;
+      let summer = LocalTimeType::new(46_800, true, Some(b"NZDT"))?;
+      let irish = LocalTimeType::new(3600, false, Some(b"IST"))?;
+      let winter = LocalTimeType::new(0, true, Some(b"GMT"))?;
+      let plain = LocalTimeType::new(0, false, None)?;
+      let daylight = LocalTimeType::new(0, true, None)?;
+      let west_three = LocalTimeType::new(-10_800, false, Some(b"-03"))?;
+      let west_two = LocalTimeType::new(-7200, true, Some(b"-02"))?;
+      let eastern = LocalTimeType::new(-18_000, false, Some(b"EST"))?;
+      let eastern_daylight = LocalTimeType::new(-14_400, true, Some(b"EDT"))?;
+      let seasons: [SeasonCase<'_>; 5] = [
+        (
+          [standard, summer],
+          (RuleDay::month_weekday(10, 1, 0)?, 7200),
+          (RuleDay::month_weekday(3, 3, 0)?, 7200),
+          &[
+            (953_384_399, summer),
+            (953_384_400, standard),
+            (970_322_399, standard),
+            (970_322_400, summer),
+          ],
+        ),
+        (
+          [irish, winter],
+          (RuleDay::month_weekday(10, 5, 0)?, 7200),
+          (RuleDay::month_weekday(3, 5, 0)?, 3600),
+          &[
+            (954_032_399, winter),
+            (954_032_400, irish),
+            (972_781_199, irish),
+            (972_781_200, winter),
+          ],
+        ),
+        (
+          [plain, daylight],
+          (RuleDay::julian_0(100)?, 0),
+          (RuleDay::julian_0(101)?, -86_500),
+          &[
+            (8_639_899, daylight),
+            (8_639_900, plain),
+            (8_639_999, plain),
+            (8_640_000, daylight),
+          ],
+        ),
+        (
+          [west_three, west_two],
+          (RuleDay::month_weekday(3, 5, 0)?, -7200),
+          (RuleDay::month_weekday(10, 5, 0)?, -3600),
+          &[
+            (954_032_399, west_three),
+            (954_032_400, west_two),
+            (972_781_199, west_two),
+            (972_781_200, west_three),
+          ],
+        ),
+        (
+          [eastern, eastern_daylight],
+          (RuleDay::julian_0(0)?, 0),
+          (RuleDay::julian_1(365)?, 90_000),
+          &[(946_702_799, eastern_daylight), (946_702_800, eastern_daylight)],
+        ),
+      ];
+      for ([normal, alternate], (start, start_seconds), (end, end_seconds), expected) in seasons {
+        let rule = AlternateTime::new(&normal, &alternate, start, start_seconds, end, end_seconds)?;
+        observe_rule(&mut samples, &rule.into(), expected);
+      }
+      Ok(samples)
+    })();
+    strict_test_support::ensure_that(
+      readings,
+      "each UTC transition selects the expected designation, daylight flag and offset",
+      |result| {
+        result.as_ref().is_ok_and(|samples| {
+          samples
+            .iter()
+            .all(|&(_, expected, ref observed)| observed.as_ref().is_ok_and(|actual| *actual == expected))
+        })
+      },
+    )
+    .map(drop)
+    .map_err(Box::new)
+  }
 
-    let min_unix_time = -67768100567971200;
-    let max_unix_time = 67767976233532799;
+  /// Source second, expected and decoded year, recurring rule, and native UTC lookup.
+  type ExtremeYear = (
+    i64,
+    i32,
+    Result<i32, ZoneError>,
+    Result<TransitionRule, ZoneError>,
+    Option<Result<LocalTimeType, ZoneError>>,
+  );
 
-    assert!(matches!(
-      transition_rule_1.find_local_time_type(min_unix_time),
-      Err(Error::OutOfRange(_))
-    ));
-    assert!(matches!(
-      transition_rule_2.find_local_time_type(max_unix_time),
-      Err(Error::OutOfRange(_))
-    ));
-
-    Ok(())
+  #[test]
+  fn test_transition_rule_overflow() -> crate::PredicateTest<[ExtremeYear; 2]> {
+    let samples = [
+      (-1, -67_768_100_567_971_200_i64, i32::MIN),
+      (1, 67_767_976_233_532_799_i64, i32::MAX),
+    ]
+    .map(|(seconds, stamp, expected)| {
+      let rule = LocalTimeType::new(seconds, false, None).and_then(|standard| {
+        AlternateTime::new(
+          &standard,
+          &LocalTimeType::new(seconds, true, None)?,
+          RuleDay::Julian1WithoutLeap(365),
+          0,
+          RuleDay::Julian1WithoutLeap(1),
+          0,
+        )
+        .map(TransitionRule::from)
+      });
+      let offset = rule.as_ref().ok().map(|rules| rules.find_local_time_type(stamp).copied());
+      (stamp, expected, super::utc_year(stamp), rule, offset)
+    });
+    strict_test_support::ensure_that(
+      samples,
+      "the endpoint years decode, but a recurring rule also needs its neighboring years",
+      |rows| {
+        rows.iter().all(|&(_, expected, ref year, _, ref lookup)| {
+          year.as_ref().is_ok_and(|actual| *actual == expected)
+            && matches!(*lookup, Some(Err(ZoneError::OutOfRange("out of range date time"))))
+        })
+      },
+    )
+    .map(drop)
+    .map_err(Box::new)
   }
 }

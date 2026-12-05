@@ -98,9 +98,9 @@
 //! Notes:
 //!
 //! [^1]: `%C`, `%y`:
-//! This is floor division, so 100 BCE (year number -99) will print `-1` and `99` respectively.
-//! For `%y`, values greater or equal to 70 are interpreted as being in the 20th century,
-//! values smaller than 70 in the 21st century.
+//! Century uses floor division and the year within the century uses its nonnegative remainder. Year
+//! -1 prints `-1` and `99` respectively. For `%y`, values greater or equal to 70 are interpreted as
+//! being in the 20th century, values smaller than 70 in the 21st century.
 //!
 //! [^2]: `%U`:
 //! Week 1 starts with the first Sunday in that year.
@@ -157,11 +157,9 @@
 //! for example CDT can mean either Central Daylight Time (North America) or
 //! China Daylight Time.
 
-#[cfg(feature = "alloc")]
-extern crate alloc;
-
 #[cfg(all(feature = "alloc", not(feature = "std"), not(test)))]
 use alloc::vec::Vec;
+use core::str::Chars;
 
 #[cfg(any(feature = "alloc", feature = "std"))]
 use super::BAD_FORMAT;
@@ -194,24 +192,60 @@ use super::nums;
 /// [`parse_from_str`] and [`format`] on types such as [`DateTime`](crate::DateTime) are easier to
 /// use.
 ///
-/// [`format`]: crate::DateTime::format
-/// [`format_with_items`]: crate::DateTime::format
+/// [`format`]: crate::DateTime::format_with_pattern
+/// [`format_with_items`]: crate::DateTime::format_with_items
 /// [`parse_from_str`]: crate::DateTime::parse_from_str
 /// [`DateTime`]: crate::DateTime
 /// [`format::parse()`]: crate::format::parse()
 #[derive(Clone, Debug)]
-#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct StrftimeItems<'a> {
   /// Remaining portion of the string.
   remainder:  &'a str,
   /// If the current specifier is composed of multiple formatting items (e.g. `%+`),
   /// `queue` stores a slice of `Item`s that have to be returned one by one.
   queue:      &'static [Item<'static>],
+  /// Emit the source spelling of malformed specifiers.
   lenient:    bool,
+  /// Unconsumed portion of the locale's selected date or time pattern.
   #[cfg(feature = "unstable-locales")]
   locale_str: &'a str,
+  /// Requested locale for date and time shorthands.
   #[cfg(feature = "unstable-locales")]
   locale:     Option<Locale>,
+}
+
+#[cfg(feature = "defmt")]
+impl defmt::Format for StrftimeItems<'_> {
+  fn format(&self, formatter: defmt::Formatter<'_>) {
+    #[cfg(not(feature = "unstable-locales"))]
+    defmt::write!(
+      formatter,
+      "StrftimeItems {{ remainder: {=str:?}, queue: {:?}, lenient: {=bool:?} }}",
+      self.remainder,
+      self.queue,
+      self.lenient,
+    );
+    // Format the locale name through Debug to avoid the upstream recursive defmt implementation.
+    #[cfg(feature = "unstable-locales")]
+    defmt::write!(
+      formatter,
+      "StrftimeItems {{ remainder: {=str:?}, queue: {:?}, lenient: {=bool:?}, locale_str: {=str:?}, locale: {:?} }}",
+      self.remainder,
+      self.queue,
+      self.lenient,
+      self.locale_str,
+      self.locale.as_ref().map(defmt::Debug2Format),
+    );
+  }
+}
+
+/// A composite directive expands either to fixed items or to a platform-independent locale pattern.
+enum Expansion {
+  /// The default grammar, shared by the POSIX directives and their unlocalized equivalents.
+  Items(&'static [Item<'static>]),
+  /// A date or time pattern supplied by the locale table.
+  #[cfg(feature = "unstable-locales")]
+  Pattern(&'static str),
 }
 
 impl<'a> StrftimeItems<'a> {
@@ -225,7 +259,11 @@ impl<'a> StrftimeItems<'a> {
   /// # Example
   ///
   /// ```
-  /// use chrono::format::*;
+  /// # fn main() -> impl std::process::Termination {
+  /// use chrono::format::Item;
+  /// use chrono::format::Numeric;
+  /// use chrono::format::Pad;
+  /// use chrono::format::StrftimeItems;
   ///
   /// let strftime_parser = StrftimeItems::new("%F"); // %F: year-month-day (ISO 8601)
   ///
@@ -236,12 +274,18 @@ impl<'a> StrftimeItems<'a> {
   ///   Item::Literal("-"),
   ///   Item::Numeric(Numeric::Day, Pad::Zero),
   /// ];
-  /// assert!(strftime_parser.eq(ISO8601_YMD_ITEMS.iter().cloned()));
+  /// strict_test_support::ensure_eq(
+  ///   strftime_parser.collect::<Vec<_>>(),
+  ///   ISO8601_YMD_ITEMS.to_vec(),
+  ///   "the ISO date shorthand expands to year, month, and day directives",
+  /// )
+  /// .map(drop)
+  /// # }
   /// ```
   #[must_use]
-  pub const fn new(s: &'a str) -> StrftimeItems<'a> {
+  pub const fn new(format: &'a str) -> Self {
     StrftimeItems {
-      remainder: s,
+      remainder: format,
       queue: &[],
       lenient: false,
       #[cfg(feature = "unstable-locales")]
@@ -258,19 +302,28 @@ impl<'a> StrftimeItems<'a> {
   /// # Example
   ///
   /// ```
-  /// use chrono::format::*;
+  /// # fn main() -> impl std::process::Termination {
+  /// use chrono::format::Item;
+  /// use chrono::format::Numeric;
+  /// use chrono::format::Pad;
+  /// use chrono::format::StrftimeItems;
   ///
   /// let strftime_parser = StrftimeItems::new_lenient("%Y-%Q"); // %Y: year, %Q: invalid
   ///
   /// const ITEMS: &[Item<'static>] =
   ///   &[Item::Numeric(Numeric::Year, Pad::Zero), Item::Literal("-"), Item::Literal("%Q")];
-  /// println!("{:?}", strftime_parser.clone().collect::<Vec<_>>());
-  /// assert!(strftime_parser.eq(ITEMS.iter().cloned()));
+  /// strict_test_support::ensure_eq(
+  ///   strftime_parser.collect::<Vec<_>>(),
+  ///   ITEMS.to_vec(),
+  ///   "lenient parsing preserves the invalid directive as a literal",
+  /// )
+  /// .map(drop)
+  /// # }
   /// ```
   #[must_use]
-  pub const fn new_lenient(s: &'a str) -> StrftimeItems<'a> {
+  pub const fn new_lenient(format: &'a str) -> Self {
     StrftimeItems {
-      remainder: s,
+      remainder: format,
       queue: &[],
       lenient: true,
       #[cfg(feature = "unstable-locales")]
@@ -305,34 +358,41 @@ impl<'a> StrftimeItems<'a> {
   /// # Example
   ///
   /// ```
-  /// # #[cfg(feature = "alloc")] {
+  /// # #[cfg(feature = "alloc")]
+  /// # fn main() -> impl std::process::Termination {
   /// use chrono::FixedOffset;
   /// use chrono::TimeZone;
   /// use chrono::format::Locale;
   /// use chrono::format::StrftimeItems;
+  /// let instant = FixedOffset::east_opt(32_400)
+  ///   .and_then(|zone| zone.with_ymd_and_hms(2023, 7, 11, 0, 34, 59).single());
   ///
-  /// let dt = FixedOffset::east_opt(9 * 60 * 60)
-  ///   .unwrap()
-  ///   .with_ymd_and_hms(2023, 7, 11, 0, 34, 59)
-  ///   .unwrap();
-  ///
-  /// // Note: you usually want to combine `StrftimeItems::new_with_locale` with other
-  /// // locale-aware methods such as `DateTime::format_localized_with_items`.
-  /// // We use the regular `format_with_items` to show only how the formatting changes.
-  ///
-  /// let fmtr = dt.format_with_items(StrftimeItems::new_with_locale("%x", Locale::en_US));
-  /// assert_eq!(fmtr.to_string(), "07/11/2023");
-  /// let fmtr = dt.format_with_items(StrftimeItems::new_with_locale("%x", Locale::ko_KR));
-  /// assert_eq!(fmtr.to_string(), "2023년 07월 11일");
-  /// let fmtr = dt.format_with_items(StrftimeItems::new_with_locale("%x", Locale::ja_JP));
-  /// assert_eq!(fmtr.to_string(), "2023年07月11日");
+  /// // Locale-specific items select each locale's date format.
+  /// let dates = [Locale::en_US, Locale::ko_KR, Locale::ja_JP].map(|locale| {
+  ///   instant.map(|reading| {
+  ///     let mut text = String::new();
+  ///     let written = reading
+  ///       .format_with_items(StrftimeItems::new_with_locale("%x", locale))
+  ///       .write_to(&mut text);
+  ///     (text, written)
+  ///   })
+  /// });
+  /// let expected = ["07/11/2023", "2023년 07월 11일", "2023年07月11日"];
+  /// strict_test_support::ensure_eq(
+  ///   dates,
+  ///   expected.map(|text| Some((text.to_owned(), Ok(())))),
+  ///   "localized date order and literals",
+  /// )
+  /// .map(drop)
   /// # }
+  /// # #[cfg(not(feature = "alloc"))]
+  /// # fn main() {}
   /// ```
   #[cfg(feature = "unstable-locales")]
   #[must_use]
-  pub const fn new_with_locale(s: &'a str, locale: Locale) -> StrftimeItems<'a> {
+  pub const fn new_with_locale(format: &'a str, locale: Locale) -> Self {
     StrftimeItems {
-      remainder:  s,
+      remainder:  format,
       queue:      &[],
       lenient:    false,
       locale_str: "",
@@ -365,40 +425,51 @@ impl<'a> StrftimeItems<'a> {
   /// # Example
   ///
   /// ```
+  /// # fn main() -> impl std::process::Termination {
   /// use chrono::NaiveDate;
+  /// use chrono::ParseError;
   /// use chrono::format::Parsed;
   /// use chrono::format::StrftimeItems;
   /// use chrono::format::parse;
   ///
-  /// let fmt_items = StrftimeItems::new("%e %b %Y %k.%M").parse()?;
-  /// let datetime = NaiveDate::from_ymd_opt(2023, 7, 11).unwrap().and_hms_opt(9, 0, 0).unwrap();
+  /// let expected_text = "11 Jul 2023  9.00";
+  /// let readings = (|| {
+  ///   let items = StrftimeItems::new("%e %b %Y %k.%M").parse()?;
+  ///   let expected_time =
+  ///     NaiveDate::from_ymd_opt(2023, 7, 11).and_then(|date| date.and_hms_opt(9, 0, 0));
   ///
-  /// // Formatting
-  /// assert_eq!(
-  ///   datetime.format_with_items(fmt_items.as_slice().iter()).to_string(),
-  ///   "11 Jul 2023  9.00"
-  /// );
+  ///   let mut text = String::new();
+  ///   let written =
+  ///     expected_time.map(|instant| instant.format_with_items(items.iter()).write_to(&mut text));
   ///
-  /// // Parsing
-  /// let mut parsed = Parsed::new();
-  /// parse(
-  ///   &mut parsed,
-  ///   "11 Jul 2023  9.00",
-  ///   fmt_items.as_slice().iter(),
-  /// )?;
-  /// let parsed_dt = parsed.to_naive_datetime_with_offset(0)?;
-  /// assert_eq!(parsed_dt, datetime);
-  /// # Ok::<(), chrono::ParseError>(())
+  ///   let mut parsed = Parsed::new();
+  ///   parse(&mut parsed, expected_text, items.iter())?;
+  ///   let decoded = parsed.resolve_naive_datetime_with_offset(0);
+  ///   Ok::<_, ParseError>((expected_time, written, text, decoded))
+  /// })();
+  /// strict_test_support::ensure_that(
+  ///   readings,
+  ///   "the parsed directives work for both writing and reading",
+  ///   |result| {
+  ///     result.as_ref().is_ok_and(|(expected_time, written, text, decoded)| {
+  ///       written == &Some(Ok(()))
+  ///         && text == expected_text
+  ///         && decoded.as_ref().is_ok_and(|instant| expected_time.as_ref() == Some(instant))
+  ///     })
+  ///   },
+  /// )
+  /// .map(drop)
+  /// # }
   /// ```
   #[cfg(any(feature = "alloc", feature = "std"))]
   pub fn parse(self) -> Result<Vec<Item<'a>>, ParseError> {
-    self
-      .into_iter()
-      .map(|item| match item == Item::Error {
-        false => Ok(item),
-        true => Err(BAD_FORMAT),
-      })
-      .collect()
+    self.valid_directives().collect()
+  }
+
+  /// Retain each parsed directive and report an invalid one to either collecting API.
+  #[cfg(any(feature = "alloc", feature = "std"))]
+  fn valid_directives(self) -> impl Iterator<Item = Result<Item<'a>, ParseError>> {
+    self.map(|directive| (directive != Item::Error).then_some(directive).ok_or(BAD_FORMAT))
   }
 
   /// Parse format string into a `Vec` of [`Item`]'s that contain no references to slices of the
@@ -417,6 +488,7 @@ impl<'a> StrftimeItems<'a> {
   /// # Example
   ///
   /// ```
+  /// # fn main() -> impl std::process::Termination {
   /// use chrono::NaiveDate;
   /// use chrono::format::Item;
   /// use chrono::format::ParseError;
@@ -428,256 +500,264 @@ impl<'a> StrftimeItems<'a> {
   ///   StrftimeItems::new(&fmt_string).parse_to_owned()
   /// }
   ///
-  /// let fmt_items = format_items("%e %b %Y", "%k.%M")?;
-  /// let datetime = NaiveDate::from_ymd_opt(2023, 7, 11).unwrap().and_hms_opt(9, 0, 0).unwrap();
-  ///
-  /// assert_eq!(
-  ///   datetime.format_with_items(fmt_items.as_slice().iter()).to_string(),
-  ///   "11 Jul 2023  9.00"
-  /// );
-  /// # Ok::<(), ParseError>(())
+  /// let readings = format_items("%e %b %Y", "%k.%M").map(|items| {
+  ///   let datetime = NaiveDate::from_ymd_opt(2023, 7, 11).and_then(|date| date.and_hms_opt(9, 0, 0));
+  ///   let mut text = String::new();
+  ///   let written =
+  ///     datetime.map(|instant| instant.format_with_items(items.iter()).write_to(&mut text));
+  ///   (written, text)
+  /// });
+  /// strict_test_support::ensure_eq(
+  ///   readings,
+  ///   Ok((Some(Ok(())), String::from("11 Jul 2023  9.00"))),
+  ///   "the owned directives still format after the source string has been dropped",
+  /// )
+  /// .map(drop)
+  /// # }
   /// ```
   #[cfg(any(feature = "alloc", feature = "std"))]
   pub fn parse_to_owned(self) -> Result<Vec<Item<'static>>, ParseError> {
     self
-      .into_iter()
-      .map(|item| match item == Item::Error {
-        false => Ok(item.to_owned()),
-        true => Err(BAD_FORMAT),
-      })
+      .valid_directives()
+      .map(|directive| directive.map(Item::into_owned))
       .collect()
   }
 
-  fn parse_next_item(&mut self, mut remainder: &'a str) -> Option<(&'a str, Item<'a>)> {
-    use InternalInternal::*;
-    use Item::Literal;
-    use Item::Space;
-    use Numeric::*;
-
-    let (original, mut remainder) = match remainder.chars().next()? {
-      // the next item is a specifier
-      '%' => (remainder, &remainder[1..]),
-
-      // the next item is space
-      c if c.is_whitespace() => {
-        // `%` is not a whitespace, so `c != '%'` is redundant
-        let nextspec = remainder.find(|c: char| !c.is_whitespace()).unwrap_or(remainder.len());
-        assert!(nextspec > 0);
-        let item = Space(&remainder[..nextspec]);
-        remainder = &remainder[nextspec..];
-        return Some((remainder, item));
-      }
-
-      // the next item is literal
-      _ => {
-        let nextspec = remainder
-          .find(|c: char| c.is_whitespace() || c == '%')
-          .unwrap_or(remainder.len());
-        assert!(nextspec > 0);
-        let item = Literal(&remainder[..nextspec]);
-        remainder = &remainder[nextspec..];
-        return Some((remainder, item));
-      }
-    };
-
-    macro_rules! next {
-      () => {
-        match remainder.chars().next() {
-          Some(x) => {
-            remainder = &remainder[x.len_utf8()..];
-            x
-          }
-          None => return Some((remainder, self.error(original, remainder))), // premature end of string
-        }
-      };
+  /// Consume exactly one directive, literal run, or whitespace run.
+  fn parse_next_item(&mut self, original: &'a str) -> Option<(&'a str, Item<'a>)> {
+    let mut characters = original.chars();
+    let first = characters.next()?;
+    if first != '%' {
+      let whitespace = first.is_whitespace();
+      let boundary = original.find(|character: char| character == '%' || character.is_whitespace() != whitespace);
+      let (token, tail) = original.split_at_checked(boundary.unwrap_or(original.len()))?;
+      return Some((
+        tail,
+        if whitespace {
+          Item::Space(token)
+        } else {
+          Item::Literal(token)
+        },
+      ));
     }
-
-    let spec = next!();
-    let pad_override = match spec {
+    let Some(prefix) = characters.next() else {
+      return Some(("", self.error(original, "")));
+    };
+    let padding = match prefix {
       '-' => Some(Pad::None),
       '0' => Some(Pad::Zero),
       '_' => Some(Pad::Space),
       _ => None,
     };
-
-    let is_alternate = spec == '#';
-    let spec = if pad_override.is_some() || is_alternate {
-      next!()
+    let alternate = prefix == '#';
+    let specifier = if padding.is_some() || alternate {
+      let Some(next) = characters.next() else {
+        return Some(("", self.error(original, "")));
+      };
+      next
     } else {
-      spec
+      prefix
     };
-    if is_alternate && !HAVE_ALTERNATES.contains(spec) {
-      return Some((remainder, self.error(original, remainder)));
+    let directive = self.modified_directive(specifier, padding, alternate, &mut characters);
+    let remainder = characters.as_str();
+    Some((remainder, directive.unwrap_or_else(|| self.error(original, remainder))))
+  }
+
+  /// Apply numeric padding only to a single numeric directive.
+  ///
+  /// A composite expands into multiple items and has no single field to pad. Check padding
+  /// before expanding so lenient mode can return the rejected source text without queuing part
+  /// of a composite. The alternate modifier is reserved for the permissive offset parser.
+  fn modified_directive(&mut self, specifier: char, padding: Option<Pad>, alternate: bool, rest: &mut Chars<'_>) -> Option<Item<'a>> {
+    if alternate && specifier != 'z' {
+      return None;
     }
-
-    macro_rules! queue {
-            [$head:expr, $($tail:expr),+ $(,)*] => ({
-                const QUEUE: &'static [Item<'static>] = &[$($tail),+];
-                self.queue = QUEUE;
-                $head
-            })
-        }
-
-    #[cfg(not(feature = "unstable-locales"))]
-    macro_rules! queue_from_slice {
-      ($slice:expr) => {{
-        self.queue = &$slice[1..];
-        $slice[0].clone()
-      }};
+    if let Some(expansion) = Self::composite(
+      specifier,
+      #[cfg(feature = "unstable-locales")]
+      self.locale,
+    ) {
+      return padding.is_none().then(|| self.expand(&expansion));
     }
+    let field = Self::directive(specifier, alternate, rest)?;
+    let Some(pad) = padding else { return Some(field) };
+    if let Item::Numeric(kind, _) = field {
+      Some(Item::Numeric(kind, pad))
+    } else {
+      None
+    }
+  }
 
-    let item = match spec {
+  /// Decode a single field. For an invalid fraction, consume its attempted suffix so lenient
+  /// parsing retains exactly the characters that made up the invalid directive.
+  #[allow(
+    clippy::single_call_fn,
+    reason = "keeps directive decoding and attempted suffix consumption separate from padding and composite validation"
+  )]
+  fn directive(specifier: char, alternate: bool, rest: &mut Chars<'_>) -> Option<Item<'static>> {
+    if let Some(number) = Self::numeric_directive(specifier) {
+      return Some(number);
+    }
+    Some(match specifier {
       'A' => fixed(Fixed::LongWeekdayName),
       'B' => fixed(Fixed::LongMonthName),
-      'C' => num0(YearDiv100),
-      'D' => {
-        queue![num0(Month), Literal("/"), num0(Day), Literal("/"), num0(YearMod100)]
-      }
-      'F' => queue![num0(Year), Literal("-"), num0(Month), Literal("-"), num0(Day)],
-      'G' => num0(IsoYear),
-      'H' => num0(Hour),
-      'I' => num0(Hour12),
-      'M' => num0(Minute),
       'P' => fixed(Fixed::LowerAmPm),
-      'R' => queue![num0(Hour), Literal(":"), num0(Minute)],
-      'S' => num0(Second),
-      'T' => {
-        queue![num0(Hour), Literal(":"), num0(Minute), Literal(":"), num0(Second)]
-      }
-      'U' => num0(WeekFromSun),
-      'V' => num0(IsoWeek),
-      'W' => num0(WeekFromMon),
-      #[cfg(not(feature = "unstable-locales"))]
-      'X' => queue_from_slice!(T_FMT),
-      #[cfg(feature = "unstable-locales")]
-      'X' => self.switch_to_locale_str(locales::t_fmt, T_FMT),
-      'Y' => num0(Year),
       'Z' => fixed(Fixed::TimezoneName),
       'a' => fixed(Fixed::ShortWeekdayName),
       'b' | 'h' => fixed(Fixed::ShortMonthName),
-      #[cfg(not(feature = "unstable-locales"))]
-      'c' => queue_from_slice!(D_T_FMT),
-      #[cfg(feature = "unstable-locales")]
-      'c' => self.switch_to_locale_str(locales::d_t_fmt, D_T_FMT),
-      'd' => num0(Day),
-      'e' => nums(Day),
-      'f' => num0(Nanosecond),
-      'g' => num0(IsoYearMod100),
-      'j' => num0(Ordinal),
-      'k' => nums(Hour),
-      'l' => nums(Hour12),
-      'm' => num0(Month),
-      'n' => Space("\n"),
+      'n' => Item::Space("\n"),
       'p' => fixed(Fixed::UpperAmPm),
-      'q' => num(Quarter),
-      #[cfg(not(feature = "unstable-locales"))]
-      'r' => queue_from_slice!(T_FMT_AMPM),
-      #[cfg(feature = "unstable-locales")]
-      'r' => {
-        if self.locale.is_some() && locales::t_fmt_ampm(self.locale.unwrap()).is_empty() {
-          // 12-hour clock not supported by this locale. Switch to 24-hour format.
-          self.switch_to_locale_str(locales::t_fmt, T_FMT)
-        } else {
-          self.switch_to_locale_str(locales::t_fmt_ampm, T_FMT_AMPM)
-        }
-      }
-      's' => num(Timestamp),
-      't' => Space("\t"),
-      'u' => num(WeekdayFromMon),
-      'v' => {
-        queue![nums(Day), Literal("-"), fixed(Fixed::ShortMonthName), Literal("-"), num0(Year)]
-      }
-      'w' => num(NumDaysFromSun),
-      #[cfg(not(feature = "unstable-locales"))]
-      'x' => queue_from_slice!(D_FMT),
-      #[cfg(feature = "unstable-locales")]
-      'x' => self.switch_to_locale_str(locales::d_fmt, D_FMT),
-      'y' => num0(YearMod100),
-      'z' => {
-        if is_alternate {
-          internal_fixed(TimezoneOffsetPermissive)
-        } else {
-          fixed(Fixed::TimezoneOffset)
-        }
-      }
+      't' => Item::Space("\t"),
+      'z' if alternate => internal_fixed(InternalInternal::TimezoneOffsetPermissive),
+      'z' => fixed(Fixed::TimezoneOffset),
       '+' => fixed(Fixed::RFC3339),
       ':' => {
-        if remainder.starts_with("::z") {
-          remainder = &remainder[3..];
-          fixed(Fixed::TimezoneOffsetTripleColon)
-        } else if remainder.starts_with(":z") {
-          remainder = &remainder[2..];
-          fixed(Fixed::TimezoneOffsetDoubleColon)
-        } else if remainder.starts_with('z') {
-          remainder = &remainder[1..];
-          fixed(Fixed::TimezoneOffsetColon)
+        let (tail, kind) = [
+          ("::z", Fixed::TimezoneOffsetTripleColon),
+          (":z", Fixed::TimezoneOffsetDoubleColon),
+          ("z", Fixed::TimezoneOffsetColon),
+        ]
+        .into_iter()
+        .find_map(|(suffix, kind)| rest.as_str().strip_prefix(suffix).map(|tail| (tail, kind)))?;
+        *rest = tail.chars();
+        fixed(kind)
+      }
+      '.' | '3' | '6' | '9' => {
+        let dotted = specifier == '.';
+        let width = if dotted { rest.next()? } else { specifier };
+        let (with_point, without_point) = match width {
+          'f' if dotted => return Some(fixed(Fixed::Nanosecond)),
+          '3' => (Fixed::Nanosecond3, InternalInternal::Nanosecond3NoDot),
+          '6' => (Fixed::Nanosecond6, InternalInternal::Nanosecond6NoDot),
+          '9' => (Fixed::Nanosecond9, InternalInternal::Nanosecond9NoDot),
+          _ => return None,
+        };
+        if rest.next()? != 'f' {
+          return None;
+        }
+        if dotted {
+          fixed(with_point)
         } else {
-          self.error(original, remainder)
+          internal_fixed(without_point)
         }
       }
-      '.' => match next!() {
-        '3' => match next!() {
-          'f' => fixed(Fixed::Nanosecond3),
-          _ => self.error(original, remainder),
-        },
-        '6' => match next!() {
-          'f' => fixed(Fixed::Nanosecond6),
-          _ => self.error(original, remainder),
-        },
-        '9' => match next!() {
-          'f' => fixed(Fixed::Nanosecond9),
-          _ => self.error(original, remainder),
-        },
-        'f' => fixed(Fixed::Nanosecond),
-        _ => self.error(original, remainder),
-      },
-      '3' => match next!() {
-        'f' => internal_fixed(Nanosecond3NoDot),
-        _ => self.error(original, remainder),
-      },
-      '6' => match next!() {
-        'f' => internal_fixed(Nanosecond6NoDot),
-        _ => self.error(original, remainder),
-      },
-      '9' => match next!() {
-        'f' => internal_fixed(Nanosecond9NoDot),
-        _ => self.error(original, remainder),
-      },
-      '%' => Literal("%"),
-      _ => self.error(original, remainder),
-    };
+      '%' => Item::Literal("%"),
+      _ => return None,
+    })
+  }
 
-    // Adjust `item` if we have any padding modifier.
-    // Not allowed on non-numeric items or on specifiers composed out of multiple
-    // formatting items.
-    if let Some(new_pad) = pad_override {
-      match item {
-        Item::Numeric(ref kind, _pad) if self.queue.is_empty() => Some((remainder, Item::Numeric(kind.clone(), new_pad))),
-        _ => Some((remainder, self.error(original, remainder))),
+  /// Map an integer directive to its numeric field and default padding.
+  #[allow(
+    clippy::single_call_fn,
+    reason = "keeps numeric field and default padding lookup declarative, independent of suffix-consuming directives"
+  )]
+  const fn numeric_directive(specifier: char) -> Option<Item<'static>> {
+    Some(match specifier {
+      'C' => num0(Numeric::YearDiv100),
+      'G' => num0(Numeric::IsoYear),
+      'H' => num0(Numeric::Hour),
+      'I' => num0(Numeric::Hour12),
+      'M' => num0(Numeric::Minute),
+      'S' => num0(Numeric::Second),
+      'U' => num0(Numeric::WeekFromSun),
+      'V' => num0(Numeric::IsoWeek),
+      'W' => num0(Numeric::WeekFromMon),
+      'Y' => num0(Numeric::Year),
+      'd' => num0(Numeric::Day),
+      'e' => nums(Numeric::Day),
+      'f' => num0(Numeric::Nanosecond),
+      'g' => num0(Numeric::IsoYearMod100),
+      'j' => num0(Numeric::Ordinal),
+      'k' => nums(Numeric::Hour),
+      'l' => nums(Numeric::Hour12),
+      'm' => num0(Numeric::Month),
+      'q' => num(Numeric::Quarter),
+      's' => num(Numeric::Timestamp),
+      'u' => num(Numeric::WeekdayFromMon),
+      'w' => num(Numeric::NumDaysFromSun),
+      'y' => num0(Numeric::YearMod100),
+      _ => return None,
+    })
+  }
+
+  /// Return the exact consumed source in lenient mode, including an incomplete directive.
+  fn error<'b>(&self, original: &'b str, remainder: &str) -> Item<'b> {
+    if self.lenient {
+      original
+        .len()
+        .checked_sub(remainder.len())
+        .and_then(|length| original.get(..length))
+        .map_or(Item::Error, Item::Literal)
+    } else {
+      Item::Error
+    }
+  }
+
+  /// Select the expansion before mutating the iterator so a rejected padding modifier consumes just
+  /// its directive.
+  #[allow(
+    clippy::single_call_fn,
+    reason = "keeps expansion selection separate from the iterator state changes that emit and queue the items"
+  )]
+  fn composite(specifier: char, #[cfg(feature = "unstable-locales")] selected_locale: Option<Locale>) -> Option<Expansion> {
+    #[cfg(feature = "unstable-locales")]
+    if let Some(locale) = selected_locale {
+      let pattern = match specifier {
+        'c' => Some(locales::d_t_fmt(locale)),
+        'x' => Some(locales::d_fmt(locale)),
+        'X' => Some(locales::t_fmt(locale)),
+        'r' => Some(match locales::t_fmt_ampm(locale) {
+          // An empty 12-hour pattern means the locale supplies only its 24-hour format.
+          "" => locales::t_fmt(locale),
+          am_pm => am_pm,
+        }),
+        _ => None,
+      };
+      if let Some(localized) = pattern {
+        return Some(Expansion::Pattern(localized));
       }
-    } else {
-      Some((remainder, item))
+    }
+    let items = match specifier {
+      'D' | 'x' => D_FMT,
+      'c' => D_T_FMT,
+      'F' => ISO_DATE,
+      'R' => HOUR_MINUTE,
+      'T' | 'X' => T_FMT,
+      'r' => T_FMT_AMPM,
+      'v' => DAY_SHORT_MONTH_YEAR,
+      _ => return None,
+    };
+    Some(Expansion::Items(items))
+  }
+
+  /// Emit the first item of a composite and retain its tail for subsequent calls to `next`.
+  fn expand(&mut self, expansion: &Expansion) -> Item<'a> {
+    match *expansion {
+      Expansion::Items(items) => match items.split_first() {
+        Some((first, tail)) => {
+          self.queue = tail;
+          first.clone()
+        }
+        None => Item::Error,
+      },
+      #[cfg(feature = "unstable-locales")]
+      Expansion::Pattern(pattern) => {
+        // Locale tables supply expanded patterns. Reject a recursive directive before entering it.
+        if !self.locale_str.is_empty() {
+          return Item::Error;
+        }
+        self.locale_str = pattern;
+        self.next_locale_item().unwrap_or(Item::Error)
+      }
     }
   }
 
-  fn error<'b>(&mut self, original: &'b str, remainder: &'b str) -> Item<'b> {
-    match self.lenient {
-      false => Item::Error,
-      true => Item::Literal(&original[..original.len() - remainder.len()]),
-    }
-  }
-
+  /// Advance inside the current locale pattern while retaining the user's format string.
   #[cfg(feature = "unstable-locales")]
-  fn switch_to_locale_str(&mut self, localized_fmt_str: impl Fn(Locale) -> &'static str, fallback: &'static [Item<'static>]) -> Item<'a> {
-    if let Some(locale) = self.locale {
-      assert!(self.locale_str.is_empty());
-      let (fmt_str, item) = self.parse_next_item(localized_fmt_str(locale)).unwrap();
-      self.locale_str = fmt_str;
-      item
-    } else {
-      self.queue = &fallback[1..];
-      fallback[0].clone()
-    }
+  fn next_locale_item(&mut self) -> Option<Item<'a>> {
+    let (tail, localized) = self.parse_next_item(self.locale_str)?;
+    self.locale_str = tail;
+    Some(localized)
   }
 }
 
@@ -686,26 +766,25 @@ impl<'a> Iterator for StrftimeItems<'a> {
 
   fn next(&mut self) -> Option<Item<'a>> {
     // We have items queued to return from a specifier composed of multiple formatting items.
-    if let Some((item, remainder)) = self.queue.split_first() {
+    if let Some((queued, remainder)) = self.queue.split_first() {
       self.queue = remainder;
-      return Some(item.clone());
+      return Some(queued.clone());
     }
 
     // We are in the middle of parsing the localized formatting string of a specifier.
     #[cfg(feature = "unstable-locales")]
-    if !self.locale_str.is_empty() {
-      let (remainder, item) = self.parse_next_item(self.locale_str)?;
-      self.locale_str = remainder;
-      return Some(item);
+    if let Some(localized) = self.next_locale_item() {
+      return Some(localized);
     }
 
     // Normal: we are parsing the formatting string.
-    let (remainder, item) = self.parse_next_item(self.remainder)?;
+    let (remainder, directive) = self.parse_next_item(self.remainder)?;
     self.remainder = remainder;
-    Some(item)
+    Some(directive)
   }
 }
 
+/// Numerical month, day and two-digit year.
 static D_FMT: &[Item<'static>] = &[
   num0(Numeric::Month),
   Item::Literal("/"),
@@ -713,6 +792,7 @@ static D_FMT: &[Item<'static>] = &[
   Item::Literal("/"),
   num0(Numeric::YearMod100),
 ];
+/// Default weekday, date, time and year.
 static D_T_FMT: &[Item<'static>] = &[
   fixed(Fixed::ShortWeekdayName),
   Item::Space(" "),
@@ -728,6 +808,7 @@ static D_T_FMT: &[Item<'static>] = &[
   Item::Space(" "),
   num0(Numeric::Year),
 ];
+/// Default 24-hour time including seconds.
 static T_FMT: &[Item<'static>] = &[
   num0(Numeric::Hour),
   Item::Literal(":"),
@@ -735,6 +816,7 @@ static T_FMT: &[Item<'static>] = &[
   Item::Literal(":"),
   num0(Numeric::Second),
 ];
+/// Default 12-hour time including seconds and the meridiem.
 static T_FMT_AMPM: &[Item<'static>] = &[
   num0(Numeric::Hour12),
   Item::Literal(":"),
@@ -745,30 +827,39 @@ static T_FMT_AMPM: &[Item<'static>] = &[
   fixed(Fixed::UpperAmPm),
 ];
 
-const HAVE_ALTERNATES: &str = "z";
+/// ISO year-month-day date.
+static ISO_DATE: &[Item<'static>] = &[
+  num0(Numeric::Year),
+  Item::Literal("-"),
+  num0(Numeric::Month),
+  Item::Literal("-"),
+  num0(Numeric::Day),
+];
+/// 24-hour time without seconds.
+static HOUR_MINUTE: &[Item<'static>] = &[num0(Numeric::Hour), Item::Literal(":"), num0(Numeric::Minute)];
+/// Space-padded day with abbreviated month name and full year.
+static DAY_SHORT_MONTH_YEAR: &[Item<'static>] = &[
+  nums(Numeric::Day),
+  Item::Literal("-"),
+  fixed(Fixed::ShortMonthName),
+  Item::Literal("-"),
+  num0(Numeric::Year),
+];
 
 #[cfg(test)]
 mod tests {
+  #[cfg(feature = "alloc")]
+  use super::super::DisplayReading;
   use super::StrftimeItems;
   #[cfg(feature = "alloc")]
   use crate::DateTime;
   #[cfg(feature = "alloc")]
   use crate::FixedOffset;
-  #[cfg(feature = "alloc")]
-  use crate::NaiveDate;
-  #[cfg(feature = "alloc")]
-  use crate::TimeZone;
-  #[cfg(feature = "alloc")]
-  use crate::Timelike;
-  #[cfg(feature = "alloc")]
-  use crate::Utc;
   use crate::format::Fixed;
   use crate::format::InternalInternal;
+  use crate::format::Item;
   use crate::format::Item::Literal;
   use crate::format::Item::Space;
-  use crate::format::Item::{
-    self,
-  };
   #[cfg(feature = "unstable-locales")]
   use crate::format::Locale;
   use crate::format::Numeric::*;
@@ -778,342 +869,464 @@ mod tests {
   use crate::format::num0;
   use crate::format::nums;
 
-  #[test]
-  fn test_strftime_items() {
-    fn parse_and_collect(s: &str) -> Vec<Item<'_>> {
-      // map any error into `[Item::Error]`. useful for easy testing.
-      eprintln!("test_strftime_items: parse_and_collect({s:?})");
-      let items = StrftimeItems::new(s);
-      let items = items.map(|spec| if spec == Item::Error { None } else { Some(spec) });
-      items.collect::<Option<Vec<_>>>().unwrap_or_else(|| vec![Item::Error])
-    }
+  /// A format string and the independent reference tokens for its full input.
+  type TokenExample = (&'static str, &'static [Item<'static>]);
+  /// Original input, reference sequence, and the actual unmodified iterator output.
+  type Tokens = (TokenExample, Vec<Item<'static>>);
+  /// A failure retains both token sequences and the source spelling.
+  type TokenFailure = strict_test_support::PredicateFailure<Tokens>;
 
-    assert_eq!(parse_and_collect(""), []);
-    assert_eq!(parse_and_collect(" "), [Space(" ")]);
-    assert_eq!(parse_and_collect("  "), [Space("  ")]);
-    // ne!
-    assert_ne!(parse_and_collect("  "), [Space(" "), Space(" ")]);
-    // eq!
-    assert_eq!(parse_and_collect("  "), [Space("  ")]);
-    assert_eq!(parse_and_collect("a"), [Literal("a")]);
-    assert_eq!(parse_and_collect("ab"), [Literal("ab")]);
-    assert_eq!(parse_and_collect("😽"), [Literal("😽")]);
-    assert_eq!(parse_and_collect("a😽"), [Literal("a😽")]);
-    assert_eq!(parse_and_collect("😽a"), [Literal("😽a")]);
-    assert_eq!(parse_and_collect(" 😽"), [Space(" "), Literal("😽")]);
-    assert_eq!(parse_and_collect("😽 "), [Literal("😽"), Space(" ")]);
-    // ne!
-    assert_ne!(parse_and_collect("😽😽"), [Literal("😽")]);
-    assert_ne!(parse_and_collect("😽"), [Literal("😽😽")]);
-    assert_ne!(parse_and_collect("😽😽"), [Literal("😽😽"), Literal("😽")]);
-    // eq!
-    assert_eq!(parse_and_collect("😽😽"), [Literal("😽😽")]);
-    assert_eq!(parse_and_collect(" \t\n\r "), [Space(" \t\n\r ")]);
-    assert_eq!(parse_and_collect("hello?"), [Literal("hello?")]);
-    assert_eq!(parse_and_collect("a  b\t\nc"), [
-      Literal("a"),
+  /// Compare each raw lexer result with its reference, including alternative segmentations.
+  fn check_tokens(samples: &'static [TokenExample], equal: bool) -> Result<Vec<Tokens>, TokenFailure> {
+    samples
+      .iter()
+      .map(|&(source, reference)| {
+        let tokens: Vec<_> = StrftimeItems::new(source).collect();
+        strict_test_support::ensure_that(
+          ((source, reference), tokens),
+          "the lexer preserves literal and directive boundaries",
+          |&((_, expected), ref actual)| (actual.as_slice() == expected) == equal,
+        )
+      })
+      .collect()
+  }
+
+  /// Expected token boundaries for adjacent Unicode literals and whitespace.
+  static LITERAL_TOKENS: &[TokenExample] = &[
+    ("", &[]),
+    (" ", &[Space(" ")]),
+    ("  ", &[Space("  ")]),
+    ("a", &[Literal("a")]),
+    ("ab", &[Literal("ab")]),
+    ("\u{1f63d}", &[Literal("\u{1f63d}")]),
+    ("a\u{1f63d}", &[Literal("a\u{1f63d}")]),
+    ("\u{1f63d}a", &[Literal("\u{1f63d}a")]),
+    (" \u{1f63d}", &[Space(" "), Literal("\u{1f63d}")]),
+    ("\u{1f63d} ", &[Literal("\u{1f63d}"), Space(" ")]),
+    ("\u{1f63d}\u{1f63d}", &[Literal("\u{1f63d}\u{1f63d}")]),
+    (" \t\n\r ", &[Space(" \t\n\r ")]),
+    ("hello?", &[Literal("hello?")]),
+    ("a  b\t\nc", &[Literal("a"), Space("  "), Literal("b"), Space("\t\n"), Literal("c")]),
+    ("\u{1f63d}   ", &[Literal("\u{1f63d}"), Space("   ")]),
+    ("\u{1f63d}\u{1f63d}\u{1f63d}", &[Literal("\u{1f63d}\u{1f63d}\u{1f63d}")]),
+    ("\u{1f63d}\u{1f63d} \u{1f63d}", &[
+      Literal("\u{1f63d}\u{1f63d}"),
+      Space(" "),
+      Literal("\u{1f63d}"),
+    ]),
+    ("\u{1f63d}\u{1f63d}a \u{1f63d}", &[
+      Literal("\u{1f63d}\u{1f63d}a"),
+      Space(" "),
+      Literal("\u{1f63d}"),
+    ]),
+    ("\u{1f63d}\u{1f63d}a b\u{1f63d}", &[
+      Literal("\u{1f63d}\u{1f63d}a"),
+      Space(" "),
+      Literal("b\u{1f63d}"),
+    ]),
+    ("\u{1f63d}\u{1f63d}a b\u{1f63d}c", &[
+      Literal("\u{1f63d}\u{1f63d}a"),
+      Space(" "),
+      Literal("b\u{1f63d}c"),
+    ]),
+    ("\u{1f63d}\u{1f63d}   ", &[Literal("\u{1f63d}\u{1f63d}"), Space("   ")]),
+    ("\u{1f63d}\u{1f63d}   \u{1f63d}", &[
+      Literal("\u{1f63d}\u{1f63d}"),
+      Space("   "),
+      Literal("\u{1f63d}"),
+    ]),
+    ("   \u{1f63d}", &[Space("   "), Literal("\u{1f63d}")]),
+    ("   \u{1f63d} ", &[Space("   "), Literal("\u{1f63d}"), Space(" ")]),
+    ("   \u{1f63d} \u{1f63d}", &[
+      Space("   "),
+      Literal("\u{1f63d}"),
+      Space(" "),
+      Literal("\u{1f63d}"),
+    ]),
+    ("   \u{1f63d} \u{1f63d} ", &[
+      Space("   "),
+      Literal("\u{1f63d}"),
+      Space(" "),
+      Literal("\u{1f63d}"),
+      Space(" "),
+    ]),
+    ("   \u{1f63d}  \u{1f63d} ", &[
+      Space("   "),
+      Literal("\u{1f63d}"),
       Space("  "),
-      Literal("b"),
-      Space("\t\n"),
-      Literal("c")
-    ]);
-    assert_eq!(parse_and_collect("100%%"), [Literal("100"), Literal("%")]);
-    assert_eq!(parse_and_collect("100%% ok"), [
+      Literal("\u{1f63d}"),
+      Space(" "),
+    ]),
+    ("   \u{1f63d}  \u{1f63d}\u{1f63d} ", &[
+      Space("   "),
+      Literal("\u{1f63d}"),
+      Space("  "),
+      Literal("\u{1f63d}\u{1f63d}"),
+      Space(" "),
+    ]),
+    ("   \u{1f63d}\u{1f63d}", &[Space("   "), Literal("\u{1f63d}\u{1f63d}")]),
+    ("   \u{1f63d}\u{1f63d} ", &[Space("   "), Literal("\u{1f63d}\u{1f63d}"), Space(" ")]),
+    ("   \u{1f63d}\u{1f63d}    ", &[
+      Space("   "),
+      Literal("\u{1f63d}\u{1f63d}"),
+      Space("    "),
+    ]),
+    (" \u{1f63d}\u{1f63d}    ", &[
+      Space(" "),
+      Literal("\u{1f63d}\u{1f63d}"),
+      Space("    "),
+    ]),
+    (" \u{1f63d} \u{1f63d}\u{1f63d}    ", &[
+      Space(" "),
+      Literal("\u{1f63d}"),
+      Space(" "),
+      Literal("\u{1f63d}\u{1f63d}"),
+      Space("    "),
+    ]),
+    (
+      " \u{1f63d} \u{1f63d}\u{306f}\u{3044}\u{1f63d}    \u{30cf}\u{30f3}\u{30d0}\u{30fc}\u{30ac}\u{30fc}",
+      &[
+        Space(" "),
+        Literal("\u{1f63d}"),
+        Space(" "),
+        Literal("\u{1f63d}\u{306f}\u{3044}\u{1f63d}"),
+        Space("    "),
+        Literal("\u{30cf}\u{30f3}\u{30d0}\u{30fc}\u{30ac}\u{30fc}"),
+      ],
+    ),
+  ];
+
+  #[test]
+  fn groups_adjacent_unicode_literals_and_whitespace() -> Result<(), TokenFailure> {
+    check_tokens(LITERAL_TOKENS, true).map(drop)
+  }
+
+  /// Token sequences that would split or shorten a literal run incorrectly.
+  static DISTINCT_TOKENS: &[TokenExample] = &[
+    ("  ", &[Space(" "), Space(" ")]),
+    ("\u{1f63d}\u{1f63d}", &[Literal("\u{1f63d}")]),
+    ("\u{1f63d}", &[Literal("\u{1f63d}\u{1f63d}")]),
+    ("\u{1f63d}\u{1f63d}", &[Literal("\u{1f63d}\u{1f63d}"), Literal("\u{1f63d}")]),
+  ];
+
+  #[test]
+  fn preserves_token_lengths_and_boundaries() -> Result<(), TokenFailure> {
+    check_tokens(DISTINCT_TOKENS, false).map(drop)
+  }
+
+  /// Expected expansions for directives, explicit padding, and escaped percent signs.
+  static DIRECTIVE_TOKENS: &[TokenExample] = &[
+    ("100%%", &[Literal("100"), Literal("%")]),
+    ("100%% ok", &[Literal("100"), Literal("%"), Space(" "), Literal("ok")]),
+    ("%%PDF-1.0", &[Literal("%"), Literal("PDF-1.0")]),
+    ("%Y-%m-%d", &[num0(Year), Literal("-"), num0(Month), Literal("-"), num0(Day)]),
+    ("%%\u{1f63d}%%\u{1f63d}", &[
+      Literal("%"),
+      Literal("\u{1f63d}"),
+      Literal("%"),
+      Literal("\u{1f63d}"),
+    ]),
+    ("%Y--%m", &[num0(Year), Literal("--"), num0(Month)]),
+    ("100%%\u{1f63d}", &[Literal("100"), Literal("%"), Literal("\u{1f63d}")]),
+    ("100%%\u{1f63d}%%a", &[
       Literal("100"),
       Literal("%"),
-      Space(" "),
-      Literal("ok")
-    ]);
-    assert_eq!(parse_and_collect("%%PDF-1.0"), [Literal("%"), Literal("PDF-1.0")]);
-    assert_eq!(parse_and_collect("%Y-%m-%d"), [
+      Literal("\u{1f63d}"),
+      Literal("%"),
+      Literal("a"),
+    ]),
+    ("\u{1f63d}100%%", &[Literal("\u{1f63d}100"), Literal("%")]),
+    ("%m %d", &[num0(Month), Space(" "), num0(Day)]),
+    ("%%", &[Literal("%")]),
+    ("%a", &[fixed(Fixed::ShortWeekdayName)]),
+    ("%aa", &[fixed(Fixed::ShortWeekdayName), Literal("a")]),
+    ("%%%%", &[Literal("%"), Literal("%")]),
+    ("%%%%\u{30cf}\u{30f3}\u{30d0}\u{30fc}\u{30ac}\u{30fc}", &[
+      Literal("%"),
+      Literal("%"),
+      Literal("\u{30cf}\u{30f3}\u{30d0}\u{30fc}\u{30ac}\u{30fc}"),
+    ]),
+    ("%-j", &[num(Ordinal)]),
+    ("%0j", &[num0(Ordinal)]),
+    ("%_j", &[nums(Ordinal)]),
+    ("%-e", &[num(Day)]),
+    ("%0e", &[num0(Day)]),
+    ("%_e", &[nums(Day)]),
+    ("%z", &[fixed(Fixed::TimezoneOffset)]),
+    ("%:z", &[fixed(Fixed::TimezoneOffsetColon)]),
+    ("%Z", &[fixed(Fixed::TimezoneName)]),
+    ("%ZZZZ", &[fixed(Fixed::TimezoneName), Literal("ZZZ")]),
+    ("%Z\u{1f63d}", &[fixed(Fixed::TimezoneName), Literal("\u{1f63d}")]),
+    ("%#z", &[internal_fixed(InternalInternal::TimezoneOffsetPermissive)]),
+    ("[%F]", &[
+      Literal("["),
       num0(Year),
       Literal("-"),
       num0(Month),
       Literal("-"),
-      num0(Day)
-    ]);
-    assert_eq!(parse_and_collect("😽   "), [Literal("😽"), Space("   ")]);
-    assert_eq!(parse_and_collect("😽😽"), [Literal("😽😽")]);
-    assert_eq!(parse_and_collect("😽😽😽"), [Literal("😽😽😽")]);
-    assert_eq!(parse_and_collect("😽😽 😽"), [Literal("😽😽"), Space(" "), Literal("😽")]);
-    assert_eq!(parse_and_collect("😽😽a 😽"), [Literal("😽😽a"), Space(" "), Literal("😽")]);
-    assert_eq!(parse_and_collect("😽😽a b😽"), [Literal("😽😽a"), Space(" "), Literal("b😽")]);
-    assert_eq!(parse_and_collect("😽😽a b😽c"), [
-      Literal("😽😽a"),
-      Space(" "),
-      Literal("b😽c")
-    ]);
-    assert_eq!(parse_and_collect("😽😽   "), [Literal("😽😽"), Space("   ")]);
-    assert_eq!(parse_and_collect("😽😽   😽"), [Literal("😽😽"), Space("   "), Literal("😽")]);
-    assert_eq!(parse_and_collect("   😽"), [Space("   "), Literal("😽")]);
-    assert_eq!(parse_and_collect("   😽 "), [Space("   "), Literal("😽"), Space(" ")]);
-    assert_eq!(parse_and_collect("   😽 😽"), [
-      Space("   "),
-      Literal("😽"),
-      Space(" "),
-      Literal("😽")
-    ]);
-    assert_eq!(parse_and_collect("   😽 😽 "), [
-      Space("   "),
-      Literal("😽"),
-      Space(" "),
-      Literal("😽"),
-      Space(" ")
-    ]);
-    assert_eq!(parse_and_collect("   😽  😽 "), [
-      Space("   "),
-      Literal("😽"),
-      Space("  "),
-      Literal("😽"),
-      Space(" ")
-    ]);
-    assert_eq!(parse_and_collect("   😽  😽😽 "), [
-      Space("   "),
-      Literal("😽"),
-      Space("  "),
-      Literal("😽😽"),
-      Space(" ")
-    ]);
-    assert_eq!(parse_and_collect("   😽😽"), [Space("   "), Literal("😽😽")]);
-    assert_eq!(parse_and_collect("   😽😽 "), [Space("   "), Literal("😽😽"), Space(" ")]);
-    assert_eq!(parse_and_collect("   😽😽    "), [Space("   "), Literal("😽😽"), Space("    ")]);
-    assert_eq!(parse_and_collect("   😽😽    "), [Space("   "), Literal("😽😽"), Space("    ")]);
-    assert_eq!(parse_and_collect(" 😽😽    "), [Space(" "), Literal("😽😽"), Space("    ")]);
-    assert_eq!(parse_and_collect(" 😽 😽😽    "), [
-      Space(" "),
-      Literal("😽"),
-      Space(" "),
-      Literal("😽😽"),
-      Space("    ")
-    ]);
-    assert_eq!(parse_and_collect(" 😽 😽はい😽    ハンバーガー"), [
-      Space(" "),
-      Literal("😽"),
-      Space(" "),
-      Literal("😽はい😽"),
-      Space("    "),
-      Literal("ハンバーガー")
-    ]);
-    assert_eq!(parse_and_collect("%%😽%%😽"), [
-      Literal("%"),
-      Literal("😽"),
-      Literal("%"),
-      Literal("😽")
-    ]);
-    assert_eq!(parse_and_collect("%Y--%m"), [num0(Year), Literal("--"), num0(Month)]);
-    assert_eq!(parse_and_collect("[%F]"), parse_and_collect("[%Y-%m-%d]"));
-    assert_eq!(parse_and_collect("100%%😽"), [Literal("100"), Literal("%"), Literal("😽")]);
-    assert_eq!(parse_and_collect("100%%😽%%a"), [
-      Literal("100"),
-      Literal("%"),
-      Literal("😽"),
-      Literal("%"),
-      Literal("a")
-    ]);
-    assert_eq!(parse_and_collect("😽100%%"), [Literal("😽100"), Literal("%")]);
-    assert_eq!(parse_and_collect("%m %d"), [num0(Month), Space(" "), num0(Day)]);
-    assert_eq!(parse_and_collect("%"), [Item::Error]);
-    assert_eq!(parse_and_collect("%%"), [Literal("%")]);
-    assert_eq!(parse_and_collect("%%%"), [Item::Error]);
-    assert_eq!(parse_and_collect("%a"), [fixed(Fixed::ShortWeekdayName)]);
-    assert_eq!(parse_and_collect("%aa"), [fixed(Fixed::ShortWeekdayName), Literal("a")]);
-    assert_eq!(parse_and_collect("%%a%"), [Item::Error]);
-    assert_eq!(parse_and_collect("%😽"), [Item::Error]);
-    assert_eq!(parse_and_collect("%😽😽"), [Item::Error]);
-    assert_eq!(parse_and_collect("%%%%"), [Literal("%"), Literal("%")]);
-    assert_eq!(parse_and_collect("%%%%ハンバーガー"), [
-      Literal("%"),
-      Literal("%"),
-      Literal("ハンバーガー")
-    ]);
-    assert_eq!(parse_and_collect("foo%?"), [Item::Error]);
-    assert_eq!(parse_and_collect("bar%42"), [Item::Error]);
-    assert_eq!(parse_and_collect("quux% +"), [Item::Error]);
-    assert_eq!(parse_and_collect("%.Z"), [Item::Error]);
-    assert_eq!(parse_and_collect("%:Z"), [Item::Error]);
-    assert_eq!(parse_and_collect("%-Z"), [Item::Error]);
-    assert_eq!(parse_and_collect("%0Z"), [Item::Error]);
-    assert_eq!(parse_and_collect("%_Z"), [Item::Error]);
-    assert_eq!(parse_and_collect("%.j"), [Item::Error]);
-    assert_eq!(parse_and_collect("%:j"), [Item::Error]);
-    assert_eq!(parse_and_collect("%-j"), [num(Ordinal)]);
-    assert_eq!(parse_and_collect("%0j"), [num0(Ordinal)]);
-    assert_eq!(parse_and_collect("%_j"), [nums(Ordinal)]);
-    assert_eq!(parse_and_collect("%.e"), [Item::Error]);
-    assert_eq!(parse_and_collect("%:e"), [Item::Error]);
-    assert_eq!(parse_and_collect("%-e"), [num(Day)]);
-    assert_eq!(parse_and_collect("%0e"), [num0(Day)]);
-    assert_eq!(parse_and_collect("%_e"), [nums(Day)]);
-    assert_eq!(parse_and_collect("%z"), [fixed(Fixed::TimezoneOffset)]);
-    assert_eq!(parse_and_collect("%:z"), [fixed(Fixed::TimezoneOffsetColon)]);
-    assert_eq!(parse_and_collect("%Z"), [fixed(Fixed::TimezoneName)]);
-    assert_eq!(parse_and_collect("%ZZZZ"), [fixed(Fixed::TimezoneName), Literal("ZZZ")]);
-    assert_eq!(parse_and_collect("%Z😽"), [fixed(Fixed::TimezoneName), Literal("😽")]);
-    assert_eq!(parse_and_collect("%#z"), [internal_fixed(
-      InternalInternal::TimezoneOffsetPermissive
-    )]);
-    assert_eq!(parse_and_collect("%#m"), [Item::Error]);
+      num0(Day),
+      Literal("]"),
+    ]),
+  ];
+
+  #[test]
+  fn expands_directives_padding_and_escaped_percent() -> Result<(), TokenFailure> {
+    check_tokens(DIRECTIVE_TOKENS, true).map(drop)
   }
 
   #[test]
-  #[cfg(feature = "alloc")]
-  fn test_strftime_docs() {
-    let dt = FixedOffset::east_opt(34200)
-      .unwrap()
-      .from_local_datetime(
-        &NaiveDate::from_ymd_opt(2001, 7, 8)
-          .unwrap()
-          .and_hms_nano_opt(0, 34, 59, 1_026_490_708)
-          .unwrap(),
+  fn malformed_directives_remain_visible_in_the_token_stream() -> crate::PredicateTest<(&'static str, Vec<Item<'static>>)> {
+    [
+      "%", "%%%", "%%a%", "%\u{1f63d}", "%\u{1f63d}\u{1f63d}", "foo%?", "bar%42", "quux% +", "%.Z", "%:Z", "%-Z", "%0Z", "%_Z", "%.j",
+      "%:j", "%.e", "%:e", "%#m",
+    ]
+    .into_iter()
+    .try_for_each(|source| {
+      let items: Vec<_> = StrftimeItems::new(source).collect();
+      strict_test_support::ensure_that(
+        (source, items),
+        "an invalid directive yields an error item even after a valid prefix",
+        |case| case.1.contains(&Item::Error),
       )
-      .unwrap();
+      .map(drop)
+      .map_err(Box::new)
+    })
+  }
 
-    // date specifiers
-    assert_eq!(dt.format("%Y").to_string(), "2001");
-    assert_eq!(dt.format("%C").to_string(), "20");
-    assert_eq!(dt.format("%y").to_string(), "01");
-    assert_eq!(dt.format("%q").to_string(), "3");
-    assert_eq!(dt.format("%m").to_string(), "07");
-    assert_eq!(dt.format("%b").to_string(), "Jul");
-    assert_eq!(dt.format("%B").to_string(), "July");
-    assert_eq!(dt.format("%h").to_string(), "Jul");
-    assert_eq!(dt.format("%d").to_string(), "08");
-    assert_eq!(dt.format("%e").to_string(), " 8");
-    assert_eq!(dt.format("%e").to_string(), dt.format("%_d").to_string());
-    assert_eq!(dt.format("%a").to_string(), "Sun");
-    assert_eq!(dt.format("%A").to_string(), "Sunday");
-    assert_eq!(dt.format("%w").to_string(), "0");
-    assert_eq!(dt.format("%u").to_string(), "7");
-    assert_eq!(dt.format("%U").to_string(), "27");
-    assert_eq!(dt.format("%W").to_string(), "27");
-    assert_eq!(dt.format("%G").to_string(), "2001");
-    assert_eq!(dt.format("%g").to_string(), "01");
-    assert_eq!(dt.format("%V").to_string(), "27");
-    assert_eq!(dt.format("%j").to_string(), "189");
-    assert_eq!(dt.format("%D").to_string(), "07/08/01");
-    assert_eq!(dt.format("%x").to_string(), "07/08/01");
-    assert_eq!(dt.format("%F").to_string(), "2001-07-08");
-    assert_eq!(dt.format("%v").to_string(), " 8-Jul-2001");
+  /// Documented directives and their expected spellings for the UTC+09:30 leap-second fixture.
+  #[cfg(feature = "alloc")]
+  const DOCUMENTED_DIRECTIVES: &[(&str, &str)] = &[
+    ("%Y", "2001"),
+    ("%C", "20"),
+    ("%y", "01"),
+    ("%q", "3"),
+    ("%m", "07"),
+    ("%b", "Jul"),
+    ("%B", "July"),
+    ("%h", "Jul"),
+    ("%d", "08"),
+    ("%e", " 8"),
+    ("%a", "Sun"),
+    ("%A", "Sunday"),
+    ("%w", "0"),
+    ("%u", "7"),
+    ("%U", "27"),
+    ("%W", "27"),
+    ("%G", "2001"),
+    ("%g", "01"),
+    ("%V", "27"),
+    ("%j", "189"),
+    ("%D", "07/08/01"),
+    ("%x", "07/08/01"),
+    ("%F", "2001-07-08"),
+    ("%v", " 8-Jul-2001"),
+    ("%H", "00"),
+    ("%k", " 0"),
+    ("%I", "12"),
+    ("%l", "12"),
+    ("%P", "am"),
+    ("%p", "AM"),
+    ("%M", "34"),
+    ("%S", "60"),
+    ("%f", "026490708"),
+    ("%.f", ".026490708"),
+    ("%.3f", ".026"),
+    ("%.6f", ".026490"),
+    ("%.9f", ".026490708"),
+    ("%3f", "026"),
+    ("%6f", "026490"),
+    ("%9f", "026490708"),
+    ("%R", "00:34"),
+    ("%T", "00:34:60"),
+    ("%X", "00:34:60"),
+    ("%r", "12:34:60 AM"),
+    ("%z", "+0930"),
+    ("%:z", "+09:30"),
+    ("%::z", "+09:30:00"),
+    ("%:::z", "+09"),
+    ("%c", "Sun Jul  8 00:34:60 2001"),
+    ("%+", "2001-07-08T00:34:60.026490708+09:30"),
+    ("%s", "994518299"),
+    ("%t", "\t"),
+    ("%n", "\n"),
+    ("%%", "%"),
+    ("  %Y%d%m%%%%%t%H%M%S\t", "  20010807%%\t003460\t"),
+    ("  %Y%d%m%%%%%t%H:%P:%M%S%:::z\t", "  20010807%%\t00:am:3460+09\t"),
+    ("%_d", " 8"),
+    ("%_H", " 0"),
+    ("%_I", "12"),
+  ];
 
-    // time specifiers
-    assert_eq!(dt.format("%H").to_string(), "00");
-    assert_eq!(dt.format("%k").to_string(), " 0");
-    assert_eq!(dt.format("%k").to_string(), dt.format("%_H").to_string());
-    assert_eq!(dt.format("%I").to_string(), "12");
-    assert_eq!(dt.format("%l").to_string(), "12");
-    assert_eq!(dt.format("%l").to_string(), dt.format("%_I").to_string());
-    assert_eq!(dt.format("%P").to_string(), "am");
-    assert_eq!(dt.format("%p").to_string(), "AM");
-    assert_eq!(dt.format("%M").to_string(), "34");
-    assert_eq!(dt.format("%S").to_string(), "60");
-    assert_eq!(dt.format("%f").to_string(), "026490708");
-    assert_eq!(dt.format("%.f").to_string(), ".026490708");
-    assert_eq!(dt.with_nanosecond(1_026_490_000).unwrap().format("%.f").to_string(), ".026490");
-    assert_eq!(dt.format("%.3f").to_string(), ".026");
-    assert_eq!(dt.format("%.6f").to_string(), ".026490");
-    assert_eq!(dt.format("%.9f").to_string(), ".026490708");
-    assert_eq!(dt.format("%3f").to_string(), "026");
-    assert_eq!(dt.format("%6f").to_string(), "026490");
-    assert_eq!(dt.format("%9f").to_string(), "026490708");
-    assert_eq!(dt.format("%R").to_string(), "00:34");
-    assert_eq!(dt.format("%T").to_string(), "00:34:60");
-    assert_eq!(dt.format("%X").to_string(), "00:34:60");
-    assert_eq!(dt.format("%r").to_string(), "12:34:60 AM");
+  /// Observed directive spellings, explicit parser outcomes, and the fixture instant.
+  #[cfg(feature = "alloc")]
+  type DocumentedReadings = (
+    Vec<Rendering>,
+    [crate::ParseResult<DateTime<FixedOffset>>; 3],
+    Option<DateTime<FixedOffset>>,
+  );
 
-    // time zone specifiers
-    // assert_eq!(dt.format("%Z").to_string(), "ACST");
-    assert_eq!(dt.format("%z").to_string(), "+0930");
-    assert_eq!(dt.format("%:z").to_string(), "+09:30");
-    assert_eq!(dt.format("%::z").to_string(), "+09:30:00");
-    assert_eq!(dt.format("%:::z").to_string(), "+09");
+  #[test]
+  #[cfg(feature = "alloc")]
+  fn test_strftime_docs() -> crate::PredicateTest<DocumentedReadings> {
+    use crate::Timelike as _;
 
-    // date & time specifiers
-    assert_eq!(dt.format("%c").to_string(), "Sun Jul  8 00:34:60 2001");
-    assert_eq!(dt.format("%+").to_string(), "2001-07-08T00:34:60.026490708+09:30");
+    let instant = leap_fixture();
+    let mut renderings: Vec<_> = DOCUMENTED_DIRECTIVES
+      .iter()
+      .copied()
+      .map(|(pattern, expected)| {
+        (
+          pattern,
+          instant.map(|reading| DisplayReading::record(&reading.format_with_pattern(pattern))),
+          expected,
+        )
+      })
+      .collect();
+    let micros = instant.and_then(|reading| reading.with_nanosecond(1_026_490_000));
+    renderings.push((
+      "%.f",
+      micros.map(|reading| DisplayReading::record(&reading.format_with_pattern("%.f"))),
+      ".026490",
+    ));
+    renderings.push((
+      "%+",
+      micros.map(|reading| DisplayReading::record(&reading.format_with_pattern("%+"))),
+      "2001-07-08T00:34:60.026490+09:30",
+    ));
+    renderings.push((
+      "%+",
+      instant.map(|reading| DisplayReading::record(&reading.to_utc().format_with_pattern("%+"))),
+      "2001-07-07T15:04:60.026490708+00:00",
+    ));
+    let aliases = [
+      "2001-07-07T15:04:60.026490708Z",
+      "2001-07-07T15:04:60.026490708UTC",
+      "2001-07-07t15:04:60.026490708utc",
+    ]
+    .map(|input| DateTime::parse_from_str(input, "%+"));
+    strict_test_support::ensure_that(
+      (renderings, aliases, instant),
+      "documented calendar and clock spellings and UTC aliases",
+      |&(ref rows, ref parsed, reference)| {
+        let Some(expected) = reference else { return false };
+        rows.iter().all(rendering_agrees)
+          && parsed.iter().all(|reading| {
+            reading
+              .as_ref()
+              .is_ok_and(|utc| *utc == expected && utc.offset().local_minus_utc() == 0)
+          })
+      },
+    )
+    .map(drop)
+    .map_err(Box::new)
+  }
 
-    assert_eq!(
-      dt.with_timezone(&Utc).format("%+").to_string(),
-      "2001-07-07T15:04:60.026490708+00:00"
-    );
-    assert_eq!(
-      dt.with_timezone(&Utc),
-      DateTime::parse_from_str("2001-07-07T15:04:60.026490708Z", "%+").unwrap()
-    );
-    assert_eq!(
-      dt.with_timezone(&Utc),
-      DateTime::parse_from_str("2001-07-07T15:04:60.026490708UTC", "%+").unwrap()
-    );
-    assert_eq!(
-      dt.with_timezone(&Utc),
-      DateTime::parse_from_str("2001-07-07t15:04:60.026490708utc", "%+").unwrap()
-    );
+  /// Documented format directive, observed text, and its expected spelling.
+  #[cfg(feature = "alloc")]
+  type Rendering = (&'static str, Option<DisplayReading>, &'static str);
 
-    assert_eq!(
-      dt.with_nanosecond(1_026_490_000).unwrap().format("%+").to_string(),
-      "2001-07-08T00:34:60.026490+09:30"
-    );
-    assert_eq!(dt.format("%s").to_string(), "994518299");
+  /// Check a documented spelling without accepting missing fixture fields.
+  #[cfg(feature = "alloc")]
+  #[allow(
+    clippy::single_call_fn,
+    reason = "shares the check for documented rendered text across the baseline and feature-gated localized examples"
+  )]
+  fn rendering_agrees(&(_, ref reading, expected): &Rendering) -> bool {
+    reading.as_ref().is_some_and(|written| written.matches(expected))
+  }
 
-    // special specifiers
-    assert_eq!(dt.format("%t").to_string(), "\t");
-    assert_eq!(dt.format("%n").to_string(), "\n");
-    assert_eq!(dt.format("%%").to_string(), "%");
-
-    // complex format specifiers
-    assert_eq!(dt.format("  %Y%d%m%%%%%t%H%M%S\t").to_string(), "  20010807%%\t003460\t");
-    assert_eq!(
-      dt.format("  %Y%d%m%%%%%t%H:%P:%M%S%:::z\t").to_string(),
-      "  20010807%%\t00:am:3460+09\t"
-    );
+  /// The leap second used by the strftime reference in its original UTC+09:30 zone.
+  #[cfg(feature = "alloc")]
+  fn leap_fixture() -> Option<DateTime<FixedOffset>> {
+    use crate::zoned_reading;
+    FixedOffset::east_opt(34_200).and_then(|zone| zoned_reading(&zone, (2001, 7, 8), (0, 34, 59, 1_026_490_708)).single())
   }
 
   #[test]
   #[cfg(all(feature = "unstable-locales", feature = "alloc"))]
-  fn test_strftime_docs_localized() {
-    let dt = FixedOffset::east_opt(34200)
-      .unwrap()
-      .with_ymd_and_hms(2001, 7, 8, 0, 34, 59)
-      .unwrap()
-      .with_nanosecond(1_026_490_708)
-      .unwrap();
-
-    // date specifiers
-    assert_eq!(dt.format_localized("%b", Locale::fr_BE).to_string(), "jui");
-    assert_eq!(dt.format_localized("%B", Locale::fr_BE).to_string(), "juillet");
-    assert_eq!(dt.format_localized("%h", Locale::fr_BE).to_string(), "jui");
-    assert_eq!(dt.format_localized("%a", Locale::fr_BE).to_string(), "dim");
-    assert_eq!(dt.format_localized("%A", Locale::fr_BE).to_string(), "dimanche");
-    assert_eq!(dt.format_localized("%D", Locale::fr_BE).to_string(), "07/08/01");
-    assert_eq!(dt.format_localized("%x", Locale::fr_BE).to_string(), "08/07/01");
-    assert_eq!(dt.format_localized("%F", Locale::fr_BE).to_string(), "2001-07-08");
-    assert_eq!(dt.format_localized("%v", Locale::fr_BE).to_string(), " 8-jui-2001");
-
-    // time specifiers
-    assert_eq!(dt.format_localized("%P", Locale::fr_BE).to_string(), "");
-    assert_eq!(dt.format_localized("%p", Locale::fr_BE).to_string(), "");
-    assert_eq!(dt.format_localized("%R", Locale::fr_BE).to_string(), "00:34");
-    assert_eq!(dt.format_localized("%T", Locale::fr_BE).to_string(), "00:34:60");
-    assert_eq!(dt.format_localized("%X", Locale::fr_BE).to_string(), "00:34:60");
-    assert_eq!(dt.format_localized("%r", Locale::fr_BE).to_string(), "00:34:60");
-
-    // date & time specifiers
-    assert_eq!(
-      dt.format_localized("%c", Locale::fr_BE).to_string(),
-      "dim 08 jui 2001 00:34:60 +09:30"
-    );
-
-    let nd = NaiveDate::from_ymd_opt(2001, 7, 8).unwrap();
-
-    // date specifiers
-    assert_eq!(nd.format_localized("%b", Locale::de_DE).to_string(), "Jul");
-    assert_eq!(nd.format_localized("%B", Locale::de_DE).to_string(), "Juli");
-    assert_eq!(nd.format_localized("%h", Locale::de_DE).to_string(), "Jul");
-    assert_eq!(nd.format_localized("%a", Locale::de_DE).to_string(), "So");
-    assert_eq!(nd.format_localized("%A", Locale::de_DE).to_string(), "Sonntag");
-    assert_eq!(nd.format_localized("%D", Locale::de_DE).to_string(), "07/08/01");
-    assert_eq!(nd.format_localized("%x", Locale::de_DE).to_string(), "08.07.2001");
-    assert_eq!(nd.format_localized("%F", Locale::de_DE).to_string(), "2001-07-08");
-    assert_eq!(nd.format_localized("%v", Locale::de_DE).to_string(), " 8-Jul-2001");
+  fn test_strftime_docs_localized() -> Result<(), strict_test_support::PredicateFailure<Vec<Rendering>>> {
+    let instant = leap_fixture();
+    let datetime_patterns = [
+      ("%b", Locale::fr_BE, "jui"),
+      ("%B", Locale::fr_BE, "juillet"),
+      ("%h", Locale::fr_BE, "jui"),
+      ("%a", Locale::fr_BE, "dim"),
+      ("%A", Locale::fr_BE, "dimanche"),
+      ("%D", Locale::fr_BE, "07/08/01"),
+      ("%x", Locale::fr_BE, "08/07/01"),
+      ("%F", Locale::fr_BE, "2001-07-08"),
+      ("%v", Locale::fr_BE, " 8-jui-2001"),
+      ("%P", Locale::fr_BE, ""),
+      ("%p", Locale::fr_BE, ""),
+      ("%R", Locale::fr_BE, "00:34"),
+      ("%T", Locale::fr_BE, "00:34:60"),
+      ("%X", Locale::fr_BE, "00:34:60"),
+      ("%r", Locale::fr_BE, "00:34:60"),
+      ("%c", Locale::fr_BE, "dim 08 jui 2001 00:34:60 +09:30"),
+      ("%b", Locale::ko_KR, " 7\u{c6d4}"),
+      ("%B", Locale::ko_KR, "7\u{c6d4}"),
+      ("%h", Locale::ko_KR, " 7\u{c6d4}"),
+      ("%a", Locale::ko_KR, "\u{c77c}"),
+      ("%A", Locale::ko_KR, "\u{c77c}\u{c694}\u{c77c}"),
+      ("%D", Locale::ko_KR, "07/08/01"),
+      ("%x", Locale::ko_KR, "2001\u{b144} 07\u{c6d4} 08\u{c77c}"),
+      ("%F", Locale::ko_KR, "2001-07-08"),
+      ("%v", Locale::ko_KR, " 8- 7\u{c6d4}-2001"),
+      ("%r", Locale::ko_KR, "\u{c624}\u{c804} 12\u{c2dc} 34\u{bd84} 60\u{cd08}"),
+      (
+        "%c",
+        Locale::ko_KR,
+        "2001\u{b144} 07\u{c6d4} 08\u{c77c} (\u{c77c}) \u{c624}\u{c804} 12\u{c2dc} 34\u{bd84} 60\u{cd08}",
+      ),
+      ("%b", Locale::ja_JP, " 7\u{6708}"),
+      ("%B", Locale::ja_JP, "7\u{6708}"),
+      ("%h", Locale::ja_JP, " 7\u{6708}"),
+      ("%a", Locale::ja_JP, "\u{65e5}"),
+      ("%A", Locale::ja_JP, "\u{65e5}\u{66dc}\u{65e5}"),
+      ("%D", Locale::ja_JP, "07/08/01"),
+      ("%x", Locale::ja_JP, "2001\u{5e74}07\u{6708}08\u{65e5}"),
+      ("%F", Locale::ja_JP, "2001-07-08"),
+      ("%v", Locale::ja_JP, " 8- 7\u{6708}-2001"),
+      ("%r", Locale::ja_JP, "\u{5348}\u{524d}12\u{6642}34\u{5206}60\u{79d2}"),
+      (
+        "%c",
+        Locale::ja_JP,
+        "2001\u{5e74}07\u{6708}08\u{65e5} 00\u{6642}34\u{5206}60\u{79d2}",
+      ),
+    ];
+    let calendar_patterns = [
+      ("%b", Locale::de_DE, "Jul"),
+      ("%B", Locale::de_DE, "Juli"),
+      ("%h", Locale::de_DE, "Jul"),
+      ("%a", Locale::de_DE, "So"),
+      ("%A", Locale::de_DE, "Sonntag"),
+      ("%D", Locale::de_DE, "07/08/01"),
+      ("%x", Locale::de_DE, "08.07.2001"),
+      ("%F", Locale::de_DE, "2001-07-08"),
+      ("%v", Locale::de_DE, " 8-Jul-2001"),
+    ];
+    let wall = instant.and_then(|reading| reading.date_naive());
+    let rows = datetime_patterns
+      .into_iter()
+      .map(|(pattern, locale, expected)| {
+        (
+          pattern,
+          instant.map(|reading| DisplayReading::record(&reading.format_localized(pattern, locale))),
+          expected,
+        )
+      })
+      .chain(calendar_patterns.into_iter().map(|(pattern, locale, expected)| {
+        (
+          pattern,
+          wall.map(|day| DisplayReading::record(&day.format_localized(pattern, locale))),
+          expected,
+        )
+      }))
+      .collect::<Vec<_>>();
+    strict_test_support::ensure_that(rows, "localized names, meridiems and composite date formats", |readings| {
+      readings.iter().all(rendering_agrees)
+    })
+    .map(drop)
   }
 
   /// Ensure parsing a timestamp with the parse-only stftime formatter "%#z" does
@@ -1122,148 +1335,198 @@ mod tests {
   /// See <https://github.com/chronotope/chrono/issues/1139>.
   #[test]
   #[cfg(feature = "alloc")]
-  fn test_parse_only_timezone_offset_permissive_no_panic() {
-    use std::fmt::Write;
+  fn test_parse_only_timezone_offset_permissive_no_panic() -> crate::PredicateTest<Option<DisplayReading>> {
+    use core::fmt;
 
-    use crate::FixedOffset;
-    use crate::NaiveDate;
-    use crate::TimeZone;
-
-    let dt = FixedOffset::east_opt(34200)
-      .unwrap()
-      .from_local_datetime(
-        &NaiveDate::from_ymd_opt(2001, 7, 8)
-          .unwrap()
-          .and_hms_nano_opt(0, 34, 59, 1_026_490_708)
-          .unwrap(),
-      )
-      .unwrap();
-
-    let mut buf = String::new();
-    let _ = write!(buf, "{}", dt.format("%#z")).expect_err("parse-only formatter should fail");
+    let output = leap_fixture().map(|instant| DisplayReading::record(&instant.format_with_pattern("%#z")));
+    strict_test_support::ensure_that(output, "formatting the parse-only directive reports the writer error", |reading| {
+      reading.as_ref().is_some_and(|written| written.result == Err(fmt::Error))
+    })
+    .map(drop)
+    .map_err(Box::new)
   }
 
   #[test]
   #[cfg(all(feature = "unstable-locales", feature = "alloc"))]
-  fn test_strftime_localized_korean() {
-    let dt = FixedOffset::east_opt(34200)
-      .unwrap()
-      .with_ymd_and_hms(2001, 7, 8, 0, 34, 59)
-      .unwrap()
-      .with_nanosecond(1_026_490_708)
-      .unwrap();
+  fn test_strftime_localized_time() -> Result<(), strict_test_support::PredicateFailure<Vec<Rendering>>> {
+    use crate::TimeZone as _;
+    use crate::Utc;
 
-    // date specifiers
-    assert_eq!(dt.format_localized("%b", Locale::ko_KR).to_string(), " 7월");
-    assert_eq!(dt.format_localized("%B", Locale::ko_KR).to_string(), "7월");
-    assert_eq!(dt.format_localized("%h", Locale::ko_KR).to_string(), " 7월");
-    assert_eq!(dt.format_localized("%a", Locale::ko_KR).to_string(), "일");
-    assert_eq!(dt.format_localized("%A", Locale::ko_KR).to_string(), "일요일");
-    assert_eq!(dt.format_localized("%D", Locale::ko_KR).to_string(), "07/08/01");
-    assert_eq!(dt.format_localized("%x", Locale::ko_KR).to_string(), "2001년 07월 08일");
-    assert_eq!(dt.format_localized("%F", Locale::ko_KR).to_string(), "2001-07-08");
-    assert_eq!(dt.format_localized("%v", Locale::ko_KR).to_string(), " 8- 7월-2001");
-    assert_eq!(dt.format_localized("%r", Locale::ko_KR).to_string(), "오전 12시 34분 60초");
-
-    // date & time specifiers
-    assert_eq!(
-      dt.format_localized("%c", Locale::ko_KR).to_string(),
-      "2001년 07월 08일 (일) 오전 12시 34분 60초"
-    );
+    let pairs = [
+      (Locale::nl_NL, ["06:54:32", "18:54:32"]),
+      (Locale::en_US, ["06:54:32 AM", "06:54:32 PM"]),
+      (Locale::hy_AM, ["06:54:32", "18:54:32"]),
+      (Locale::chr_US, [
+        "06:54:32 \u{13cc}\u{13be}\u{13b4}",
+        "06:54:32 \u{13d2}\u{13af}\u{13f1}\u{13a2}\u{13d7}\u{13e2}",
+      ]),
+    ];
+    let rows = pairs
+      .into_iter()
+      .flat_map(|(locale, expected)| {
+        [6, 18].into_iter().zip(expected).map(move |(hour, text)| {
+          (
+            "%X",
+            Utc
+              .with_ymd_and_hms(2024, 2, 9, hour, 54, 32)
+              .single()
+              .map(|instant| DisplayReading::record(&instant.format_localized("%X", locale))),
+            text,
+          )
+        })
+      })
+      .collect::<Vec<_>>();
+    strict_test_support::ensure_that(rows, "morning and evening follow each locale's time format", |readings| {
+      readings.iter().all(rendering_agrees)
+    })
+    .map(drop)
   }
 
   #[test]
-  #[cfg(all(feature = "unstable-locales", feature = "alloc"))]
-  fn test_strftime_localized_japanese() {
-    let dt = FixedOffset::east_opt(34200)
-      .unwrap()
-      .with_ymd_and_hms(2001, 7, 8, 0, 34, 59)
-      .unwrap()
-      .with_nanosecond(1_026_490_708)
-      .unwrap();
-
-    // date specifiers
-    assert_eq!(dt.format_localized("%b", Locale::ja_JP).to_string(), " 7月");
-    assert_eq!(dt.format_localized("%B", Locale::ja_JP).to_string(), "7月");
-    assert_eq!(dt.format_localized("%h", Locale::ja_JP).to_string(), " 7月");
-    assert_eq!(dt.format_localized("%a", Locale::ja_JP).to_string(), "日");
-    assert_eq!(dt.format_localized("%A", Locale::ja_JP).to_string(), "日曜日");
-    assert_eq!(dt.format_localized("%D", Locale::ja_JP).to_string(), "07/08/01");
-    assert_eq!(dt.format_localized("%x", Locale::ja_JP).to_string(), "2001年07月08日");
-    assert_eq!(dt.format_localized("%F", Locale::ja_JP).to_string(), "2001-07-08");
-    assert_eq!(dt.format_localized("%v", Locale::ja_JP).to_string(), " 8- 7月-2001");
-    assert_eq!(dt.format_localized("%r", Locale::ja_JP).to_string(), "午前12時34分60秒");
-
-    // date & time specifiers
-    assert_eq!(dt.format_localized("%c", Locale::ja_JP).to_string(), "2001年07月08日 00時34分60秒");
-  }
-
-  #[test]
-  #[cfg(all(feature = "unstable-locales", feature = "alloc"))]
-  fn test_strftime_localized_time() {
-    let dt1 = Utc.with_ymd_and_hms(2024, 2, 9, 6, 54, 32).unwrap();
-    let dt2 = Utc.with_ymd_and_hms(2024, 2, 9, 18, 54, 32).unwrap();
-    // Some of these locales gave issues before pure-rust-locales 0.8.0 with chrono 0.4.27+
-    assert_eq!(dt1.format_localized("%X", Locale::nl_NL).to_string(), "06:54:32");
-    assert_eq!(dt2.format_localized("%X", Locale::nl_NL).to_string(), "18:54:32");
-    assert_eq!(dt1.format_localized("%X", Locale::en_US).to_string(), "06:54:32 AM");
-    assert_eq!(dt2.format_localized("%X", Locale::en_US).to_string(), "06:54:32 PM");
-    assert_eq!(dt1.format_localized("%X", Locale::hy_AM).to_string(), "06:54:32");
-    assert_eq!(dt2.format_localized("%X", Locale::hy_AM).to_string(), "18:54:32");
-    assert_eq!(dt1.format_localized("%X", Locale::chr_US).to_string(), "06:54:32 ᏌᎾᎴ");
-    assert_eq!(dt2.format_localized("%X", Locale::chr_US).to_string(), "06:54:32 ᏒᎯᏱᎢᏗᏢ");
-  }
-
-  #[test]
-  #[cfg(all(feature = "unstable-locales", target_pointer_width = "64"))]
-  fn test_type_sizes() {
-    use core::mem::size_of;
-    assert_eq!(size_of::<Item>(), 24);
-    assert_eq!(size_of::<StrftimeItems>(), 56);
-    assert_eq!(size_of::<Locale>(), 2);
-  }
-
-  #[test]
-  #[cfg(all(feature = "unstable-locales", target_pointer_width = "32"))]
-  fn test_type_sizes() {
-    use core::mem::size_of;
-    assert_eq!(size_of::<Item>(), 12);
-    assert_eq!(size_of::<StrftimeItems>(), 28);
-    assert_eq!(size_of::<Locale>(), 2);
+  #[cfg(all(
+    feature = "unstable-locales",
+    any(target_pointer_width = "32", target_pointer_width = "64")
+  ))]
+  fn test_type_sizes() -> crate::ComparisonTest<[usize; 3]> {
+    let sizes = [size_of::<Item<'_>>(), size_of::<StrftimeItems<'_>>(), size_of::<Locale>()];
+    let word = size_of::<usize>();
+    strict_test_support::ensure_eq(
+      sizes,
+      [word.saturating_mul(3), word.saturating_mul(7), 2],
+      "format items and localized iterators keep their word-sized layouts",
+    )
+    .map(drop)
+    .map_err(Box::new)
   }
 
   #[test]
   #[cfg(any(feature = "alloc", feature = "std"))]
-  fn test_strftime_parse() {
-    let fmt_str = StrftimeItems::new("%Y-%m-%dT%H:%M:%S%z");
-    let fmt_items = fmt_str.parse().unwrap();
-    let dt = Utc.with_ymd_and_hms(2014, 5, 7, 12, 34, 56).unwrap();
-    assert_eq!(&dt.format_with_items(fmt_items.iter()).to_string(), "2014-05-07T12:34:56+0000");
+  fn test_strftime_parse() -> crate::PredicateTest<[ParsedRendering; 2]> {
+    use crate::TimeZone as _;
+    use crate::Utc;
+
+    let instant = Utc.with_ymd_and_hms(2014, 5, 7, 12, 34, 56).single();
+    let cases = [
+      (StrftimeItems::new("%Y-%m-%dT%H:%M:%S%z"), "2014-05-07T12:34:56+0000"),
+      (
+        StrftimeItems::new_lenient("%Y-%m-%dT%H:%M:%S%z%Q%.2f%%%"),
+        "2014-05-07T12:34:56+0000%Q%.2f%%",
+      ),
+    ];
+    let readings = cases.map(|(items, expected)| {
+      let text = items
+        .parse()
+        .map(|directives| instant.map(|reading| DisplayReading::record(&reading.format_with_items(directives.iter()))));
+      (text, expected)
+    });
+    strict_test_support::ensure_that(readings, "strict and lenient items preserve their documented formatting", |rows| {
+      rows.iter().all(|&(ref text, expected)| {
+        text
+          .as_ref()
+          .is_ok_and(|rendered| rendered.as_ref().is_some_and(|written| written.matches(expected)))
+      })
+    })
+    .map(drop)
+    .map_err(Box::new)
+  }
+
+  /// Parsed directives that survive the lifetime of the source format string.
+  #[cfg(feature = "alloc")]
+  type OwnedDirectives = crate::ParseResult<Vec<Item<'static>>>;
+
+  #[cfg(feature = "alloc")]
+  #[test]
+  fn owned_patterns_preserve_text_and_follow_the_selected_lexer_mode() -> crate::ComparisonTest<[OwnedDirectives; 3]> {
+    use super::super::BAD_FORMAT;
+
+    let readings = {
+      let format = String::from("log %Y");
+      let unknown = String::from("%Q");
+      [
+        StrftimeItems::new(&format)
+          .parse_to_owned()
+          .map(|directives| directives.into_iter().map(Item::into_owned).collect()),
+        StrftimeItems::new_lenient(&unknown).parse_to_owned(),
+        StrftimeItems::new(&unknown).parse_to_owned(),
+      ]
+    };
+    let expected = [
+      Ok(vec![Item::OwnedLiteral("log".into()), Item::OwnedSpace(" ".into()), num0(Year)]),
+      Ok(vec![Item::OwnedLiteral("%Q".into())]),
+      Err(BAD_FORMAT),
+    ];
+    strict_test_support::ensure_eq(
+      readings,
+      expected,
+      "owned directives survive the source string and retain literal or error semantics",
+    )
+    .map(drop)
+    .map_err(Box::new)
+  }
+
+  /// Directive parsing and subsequent writing with an independent expected spelling.
+  #[cfg(feature = "alloc")]
+  type ParsedRendering = (crate::ParseResult<Option<DisplayReading>>, &'static str);
+
+  /// An invalid width must advance the lexer and preserve the remainder.
+  #[test]
+  fn invalid_width_advances_to_the_following_literal() -> crate::ComparisonTest<[Option<Item<'static>>; 3]> {
+    let mut items = StrftimeItems::new("%2f");
+    strict_test_support::ensure_eq(
+      [items.next(), items.next(), items.next()],
+      [Some(Item::Error), Some(Literal("f")), None],
+      "an invalid directive consumes its width",
+    )
+    .map(drop)
+    .map_err(Box::new)
+  }
+
+  /// Reject the whole padded shorthand without leaking pending items into the user's format.
+  #[test]
+  fn padded_composites_leave_the_next_directive_intact() -> crate::ComparisonTest<[Vec<Item<'static>>; 2]> {
+    let source = "%_F/%H";
+    strict_test_support::ensure_eq(
+      [
+        StrftimeItems::new(source).collect(),
+        StrftimeItems::new_lenient(source).collect(),
+      ],
+      [vec![Item::Error, Literal("/"), num0(Hour)], vec![
+        Literal("%_F"),
+        Literal("/"),
+        num0(Hour),
+      ]],
+      "strict and lenient padding errors consume exactly one directive",
+    )
+    .map(drop)
+    .map_err(Box::new)
   }
 
   #[test]
-  #[cfg(any(feature = "alloc", feature = "std"))]
-  fn test_strftime_parse_lenient() {
-    let fmt_str = StrftimeItems::new_lenient("%Y-%m-%dT%H:%M:%S%z%Q%.2f%%%");
-    let fmt_items = fmt_str.parse().unwrap();
-    let dt = Utc.with_ymd_and_hms(2014, 5, 7, 12, 34, 56).unwrap();
-    assert_eq!(
-      &dt.format_with_items(fmt_items.iter()).to_string(),
-      "2014-05-07T12:34:56+0000%Q%.2f%%"
-    );
+  fn lenient_lexer_keeps_unicode_boundaries() -> crate::ComparisonTest<Vec<Item<'static>>, [Item<'static>; 4]> {
+    let items = StrftimeItems::new_lenient("\u{b5}%\u{2603}\u{2003}%:z").collect::<Vec<_>>();
+    strict_test_support::ensure_eq(
+      items,
+      [
+        Literal("\u{b5}"),
+        Literal("%\u{2603}"),
+        Space("\u{2003}"),
+        fixed(Fixed::TimezoneOffsetColon),
+      ],
+      "malformed Unicode directive and following whitespace keep their exact tokens",
+    )
+    .map(drop)
+    .map_err(Box::new)
   }
 
-  /// Regression test for https://github.com/chronotope/chrono/issues/1725
   #[test]
-  #[cfg(any(feature = "alloc", feature = "std"))]
-  fn test_finite() {
-    let mut i = 0;
-    for item in StrftimeItems::new("%2f") {
-      println!("{:?}", item);
-      i += 1;
-      if i > 10 {
-        panic!("infinite loop");
-      }
-    }
+  #[cfg(feature = "unstable-locales")]
+  fn rejected_locale_directive_keeps_following_localized_items() -> crate::ComparisonTest<Vec<Item<'static>>> {
+    use core::iter::once;
+
+    let actual = StrftimeItems::new_with_locale("%_x%X", Locale::en_US).collect::<Vec<_>>();
+    let expected = once(Item::Error).chain(StrftimeItems::new("%I:%M:%S %p")).collect::<Vec<_>>();
+    strict_test_support::ensure_eq(actual, expected, "a rejected date expansion leaves the localized time intact")
+      .map(drop)
+      .map_err(Box::new)
   }
 }

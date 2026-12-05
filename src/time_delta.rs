@@ -13,33 +13,25 @@
 #[cfg(all(not(feature = "std"), feature = "core-error"))]
 use core::error::Error;
 use core::fmt;
+use core::iter::Sum;
 use core::ops::Add;
-use core::ops::AddAssign;
 use core::ops::Div;
 use core::ops::Mul;
 use core::ops::Neg;
 use core::ops::Sub;
-use core::ops::SubAssign;
 use core::time::Duration;
 #[cfg(feature = "std")]
 use std::error::Error;
 
-#[cfg(feature = "rkyv")]
-use rkyv::Archive;
-#[cfg(feature = "rkyv")]
-use rkyv::Deserialize;
-#[cfg(feature = "rkyv")]
-use rkyv::Serialize;
-
-use crate::expect;
 use crate::try_opt;
+use crate::wide_i32;
 
 /// The number of nanoseconds in a microsecond.
 const NANOS_PER_MICRO: i32 = 1000;
 /// The number of nanoseconds in a millisecond.
 const NANOS_PER_MILLI: i32 = 1_000_000;
 /// The number of nanoseconds in seconds.
-pub(crate) const NANOS_PER_SEC: i32 = 1_000_000_000;
+const NANOS_PER_SEC: i32 = 1_000_000_000;
 /// The number of microseconds per second.
 const MICROS_PER_SEC: i64 = 1_000_000;
 /// The number of milliseconds per second.
@@ -53,6 +45,7 @@ const SECS_PER_DAY: i64 = 86_400;
 /// The number of (non-leap) seconds in a week.
 const SECS_PER_WEEK: i64 = 604_800;
 
+crate::ordered_archive! {
 /// Time duration with nanosecond precision.
 ///
 /// This also allows for negative durations; see individual methods for details.
@@ -63,68 +56,93 @@ const SECS_PER_WEEK: i64 = 604_800;
 /// range of `i64::MIN`. This is to allow easy flipping of sign, so that for
 /// instance `abs()` can be called without any checks.
 #[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Debug, Hash)]
-#[cfg_attr(
-  feature = "rkyv",
-  derive(Archive, Deserialize, Serialize),
-  rkyv(
-    compare(PartialEq, PartialOrd),
-    derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Hash)
-  )
-)]
-#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct TimeDelta {
+  /// Whole seconds in floor form, including for negative spans.
   secs:  i64,
-  nanos: i32, // Always 0 <= nanos < NANOS_PER_SEC
+  /// Nonnegative nanoseconds following the stored whole second.
+  nanos: i32,
+}
 }
 
-/// The minimum possible `TimeDelta`: `-i64::MAX` milliseconds.
-pub(crate) const MIN: TimeDelta = TimeDelta {
-  secs:  -i64::MAX / MILLIS_PER_SEC - 1,
-  nanos: NANOS_PER_SEC + (-i64::MAX % MILLIS_PER_SEC) as i32 * NANOS_PER_MILLI,
-};
+#[cfg(feature = "defmt")]
+crate::defmt_fields!(TimeDelta, "TimeDelta {{ secs: {=i64:?}, nanos: {=i32:?} }}", secs, nanos);
 
-/// The maximum possible `TimeDelta`: `i64::MAX` milliseconds.
-pub(crate) const MAX: TimeDelta = TimeDelta {
-  secs:  i64::MAX / MILLIS_PER_SEC,
-  nanos: (i64::MAX % MILLIS_PER_SEC) as i32 * NANOS_PER_MILLI,
-};
+/// Largest permitted absolute duration, shared by both signed endpoints.
+const MAX_MAGNITUDE: Duration = Duration::from_millis(i64::MAX.cast_unsigned());
 
 impl TimeDelta {
+  #[must_use]
   /// Makes a new `TimeDelta` with given number of seconds and nanoseconds.
   ///
   /// # Errors
   ///
   /// Returns `None` when the duration is out of bounds, or if `nanos` ≥ 1,000,000,000.
-  pub const fn new(secs: i64, nanos: u32) -> Option<TimeDelta> {
-    if secs < MIN.secs
-      || secs > MAX.secs
+  pub const fn new(secs: i64, nanos: u32) -> Option<Self> {
+    if secs < Self::MIN.secs
+      || secs > Self::MAX.secs
       || nanos >= 1_000_000_000
-      || (secs == MAX.secs && nanos > MAX.nanos as u32)
-      || (secs == MIN.secs && nanos < MIN.nanos as u32)
+      || (secs == Self::MAX.secs && nanos > Self::MAX.nanos.cast_unsigned())
+      || (secs == Self::MIN.secs && nanos < Self::MIN.nanos.cast_unsigned())
     {
       return None;
     }
-    Some(TimeDelta {
+    Some(Self {
       secs,
-      nanos: nanos as i32,
+      nanos: nanos.cast_signed(),
     })
   }
 
-  /// Makes a new `TimeDelta` with the given number of weeks.
-  ///
-  /// Equivalent to `TimeDelta::seconds(weeks * 7 * 24 * 60 * 60)` with
-  /// overflow checks.
-  ///
-  /// # Panics
-  ///
-  /// Panics when the duration is out of bounds.
-  #[inline]
-  #[must_use]
-  #[track_caller]
-  pub const fn weeks(weeks: i64) -> TimeDelta {
-    expect(TimeDelta::try_weeks(weeks), "TimeDelta::weeks out of bounds")
+  /// Convert a magnitude known to fit the signed millisecond domain into floor seconds and
+  /// nanoseconds. That bound keeps the whole seconds within `i64` and makes negation safe at
+  /// either endpoint.
+  const fn from_bounded_magnitude(magnitude: Duration, negative: bool) -> Self {
+    let positive = Self {
+      secs:  magnitude.as_secs().cast_signed(),
+      nanos: magnitude.subsec_nanos().cast_signed(),
+    };
+    if negative { positive.negated() } else { positive }
   }
 
+  /// Enforce the same symmetric bound for standard conversions and arithmetic.
+  const fn from_magnitude(magnitude: Duration, negative: bool) -> Option<Self> {
+    if magnitude.as_nanos() > MAX_MAGNITUDE.as_nanos() {
+      return None;
+    }
+    Some(Self::from_bounded_magnitude(magnitude, negative))
+  }
+
+  /// The standard library's unsigned duration for this span, retaining all nanoseconds.
+  pub(crate) const fn unsigned_magnitude(self) -> Duration {
+    let positive = self.abs();
+    Duration::new(positive.secs.cast_unsigned(), positive.nanos.cast_unsigned())
+  }
+
+  /// Combine signed calendar days, whole seconds and fractional nanoseconds.
+  /// Even the full range of all three `i32` components fits inside the signed millisecond range.
+  pub(crate) const fn from_calendar_parts(days: i32, seconds: i32, nanos: i32) -> Self {
+    Self {
+      secs:  wide_i32(days)
+        .saturating_mul(SECS_PER_DAY)
+        .saturating_add(wide_i32(seconds))
+        .saturating_add(wide_i32(nanos.div_euclid(NANOS_PER_SEC))),
+      nanos: nanos.rem_euclid(NANOS_PER_SEC),
+    }
+  }
+
+  /// Reduce a standard duration for wrapping time-of-day arithmetic, retaining one full day when
+  /// the clock must leave a leap second.
+  pub(crate) const fn for_wrapping_clock(duration: Duration) -> Self {
+    let whole = duration.as_secs();
+    let within_day = whole.rem_euclid(86_400);
+    let seconds = if whole >= 86_400 {
+      within_day.saturating_add(86_400)
+    } else {
+      within_day
+    };
+    Self::from_bounded_magnitude(Duration::new(seconds, duration.subsec_nanos()), false)
+  }
+
+  #[must_use]
   /// Makes a new `TimeDelta` with the given number of weeks.
   ///
   /// Equivalent to `TimeDelta::try_seconds(weeks * 7 * 24 * 60 * 60)` with
@@ -134,25 +152,11 @@ impl TimeDelta {
   ///
   /// Returns `None` when the `TimeDelta` would be out of bounds.
   #[inline]
-  pub const fn try_weeks(weeks: i64) -> Option<TimeDelta> {
-    TimeDelta::try_seconds(try_opt!(weeks.checked_mul(SECS_PER_WEEK)))
+  pub const fn try_weeks(weeks: i64) -> Option<Self> {
+    Self::try_seconds(try_opt!(weeks.checked_mul(SECS_PER_WEEK)))
   }
 
-  /// Makes a new `TimeDelta` with the given number of days.
-  ///
-  /// Equivalent to `TimeDelta::seconds(days * 24 * 60 * 60)` with overflow
-  /// checks.
-  ///
-  /// # Panics
-  ///
-  /// Panics when the `TimeDelta` would be out of bounds.
-  #[inline]
   #[must_use]
-  #[track_caller]
-  pub const fn days(days: i64) -> TimeDelta {
-    expect(TimeDelta::try_days(days), "TimeDelta::days out of bounds")
-  }
-
   /// Makes a new `TimeDelta` with the given number of days.
   ///
   /// Equivalent to `TimeDelta::try_seconds(days * 24 * 60 * 60)` with overflow
@@ -162,24 +166,11 @@ impl TimeDelta {
   ///
   /// Returns `None` when the `TimeDelta` would be out of bounds.
   #[inline]
-  pub const fn try_days(days: i64) -> Option<TimeDelta> {
-    TimeDelta::try_seconds(try_opt!(days.checked_mul(SECS_PER_DAY)))
+  pub const fn try_days(days: i64) -> Option<Self> {
+    Self::try_seconds(try_opt!(days.checked_mul(SECS_PER_DAY)))
   }
 
-  /// Makes a new `TimeDelta` with the given number of hours.
-  ///
-  /// Equivalent to `TimeDelta::seconds(hours * 60 * 60)` with overflow checks.
-  ///
-  /// # Panics
-  ///
-  /// Panics when the `TimeDelta` would be out of bounds.
-  #[inline]
   #[must_use]
-  #[track_caller]
-  pub const fn hours(hours: i64) -> TimeDelta {
-    expect(TimeDelta::try_hours(hours), "TimeDelta::hours out of bounds")
-  }
-
   /// Makes a new `TimeDelta` with the given number of hours.
   ///
   /// Equivalent to `TimeDelta::try_seconds(hours * 60 * 60)` with overflow checks.
@@ -188,24 +179,11 @@ impl TimeDelta {
   ///
   /// Returns `None` when the `TimeDelta` would be out of bounds.
   #[inline]
-  pub const fn try_hours(hours: i64) -> Option<TimeDelta> {
-    TimeDelta::try_seconds(try_opt!(hours.checked_mul(SECS_PER_HOUR)))
+  pub const fn try_hours(hours: i64) -> Option<Self> {
+    Self::try_seconds(try_opt!(hours.checked_mul(SECS_PER_HOUR)))
   }
 
-  /// Makes a new `TimeDelta` with the given number of minutes.
-  ///
-  /// Equivalent to `TimeDelta::seconds(minutes * 60)` with overflow checks.
-  ///
-  /// # Panics
-  ///
-  /// Panics when the `TimeDelta` would be out of bounds.
-  #[inline]
   #[must_use]
-  #[track_caller]
-  pub const fn minutes(minutes: i64) -> TimeDelta {
-    expect(TimeDelta::try_minutes(minutes), "TimeDelta::minutes out of bounds")
-  }
-
   /// Makes a new `TimeDelta` with the given number of minutes.
   ///
   /// Equivalent to `TimeDelta::try_seconds(minutes * 60)` with overflow checks.
@@ -214,23 +192,11 @@ impl TimeDelta {
   ///
   /// Returns `None` when the `TimeDelta` would be out of bounds.
   #[inline]
-  pub const fn try_minutes(minutes: i64) -> Option<TimeDelta> {
-    TimeDelta::try_seconds(try_opt!(minutes.checked_mul(SECS_PER_MINUTE)))
+  pub const fn try_minutes(minutes: i64) -> Option<Self> {
+    Self::try_seconds(try_opt!(minutes.checked_mul(SECS_PER_MINUTE)))
   }
 
-  /// Makes a new `TimeDelta` with the given number of seconds.
-  ///
-  /// # Panics
-  ///
-  /// Panics when `seconds` is more than `i64::MAX / 1_000` or less than `-i64::MAX / 1_000`
-  /// (in this context, this is the same as `i64::MIN / 1_000` due to rounding).
-  #[inline]
   #[must_use]
-  #[track_caller]
-  pub const fn seconds(seconds: i64) -> TimeDelta {
-    expect(TimeDelta::try_seconds(seconds), "TimeDelta::seconds out of bounds")
-  }
-
   /// Makes a new `TimeDelta` with the given number of seconds.
   ///
   /// # Errors
@@ -239,43 +205,23 @@ impl TimeDelta {
   /// `-i64::MAX / 1_000` (in this context, this is the same as `i64::MIN / 1_000` due to
   /// rounding).
   #[inline]
-  pub const fn try_seconds(seconds: i64) -> Option<TimeDelta> {
-    TimeDelta::new(seconds, 0)
+  pub const fn try_seconds(seconds: i64) -> Option<Self> {
+    Self::new(seconds, 0)
   }
 
-  /// Makes a new `TimeDelta` with the given number of milliseconds.
-  ///
-  /// # Panics
-  ///
-  /// Panics when the `TimeDelta` would be out of bounds, i.e. when `milliseconds` is more than
-  /// `i64::MAX` or less than `-i64::MAX`. Notably, this is not the same as `i64::MIN`.
-  #[inline]
-  #[track_caller]
-  pub const fn milliseconds(milliseconds: i64) -> TimeDelta {
-    expect(TimeDelta::try_milliseconds(milliseconds), "TimeDelta::milliseconds out of bounds")
-  }
-
+  #[must_use]
   /// Makes a new `TimeDelta` with the given number of milliseconds.
   ///
   /// # Errors
   ///
-  /// Returns `None` the `TimeDelta` would be out of bounds, i.e. when `milliseconds` is more
-  /// than `i64::MAX` or less than `-i64::MAX`. Notably, this is not the same as `i64::MIN`.
+  /// Returns `None` for `i64::MIN`. Every other `i64` millisecond count lies in the symmetric
+  /// interval from `-i64::MAX` through `i64::MAX`.
   #[inline]
-  pub const fn try_milliseconds(milliseconds: i64) -> Option<TimeDelta> {
-    // We don't need to compare against MAX, as this function accepts an
-    // i64, and MAX is aligned to i64::MAX milliseconds.
-    if milliseconds < -i64::MAX {
-      return None;
-    }
-    let (secs, millis) = div_mod_floor_64(milliseconds, MILLIS_PER_SEC);
-    let d = TimeDelta {
-      secs,
-      nanos: millis as i32 * NANOS_PER_MILLI,
-    };
-    Some(d)
+  pub const fn try_milliseconds(milliseconds: i64) -> Option<Self> {
+    Self::from_magnitude(Duration::from_millis(milliseconds.unsigned_abs()), milliseconds.is_negative())
   }
 
+  #[must_use]
   /// Makes a new `TimeDelta` with the given number of microseconds.
   ///
   /// The number of microseconds acceptable by this constructor is less than
@@ -283,15 +229,11 @@ impl TimeDelta {
   /// not possible to specify a value that would be out of bounds. This
   /// function is therefore infallible.
   #[inline]
-  pub const fn microseconds(microseconds: i64) -> TimeDelta {
-    let (secs, micros) = div_mod_floor_64(microseconds, MICROS_PER_SEC);
-    let nanos = micros as i32 * NANOS_PER_MICRO;
-    TimeDelta {
-      secs,
-      nanos,
-    }
+  pub const fn microseconds(microseconds: i64) -> Self {
+    Self::from_bounded_magnitude(Duration::from_micros(microseconds.unsigned_abs()), microseconds.is_negative())
   }
 
+  #[must_use]
   /// Makes a new `TimeDelta` with the given number of nanoseconds.
   ///
   /// The number of nanoseconds acceptable by this constructor is less than
@@ -299,110 +241,122 @@ impl TimeDelta {
   /// not possible to specify a value that would be out of bounds. This
   /// function is therefore infallible.
   #[inline]
-  pub const fn nanoseconds(nanos: i64) -> TimeDelta {
-    let (secs, nanos) = div_mod_floor_64(nanos, NANOS_PER_SEC as i64);
-    TimeDelta {
-      secs,
-      nanos: nanos as i32,
-    }
+  pub const fn nanoseconds(nanos: i64) -> Self {
+    Self::from_bounded_magnitude(Duration::from_nanos(nanos.unsigned_abs()), nanos.is_negative())
   }
 
+  #[must_use]
   /// Returns the total number of whole weeks in the `TimeDelta`.
   #[inline]
-  pub const fn num_weeks(&self) -> i64 {
-    self.num_days() / 7
+  pub const fn num_weeks(self) -> i64 {
+    self.num_days().wrapping_div(7)
   }
 
+  #[must_use]
   /// Returns the total number of whole days in the `TimeDelta`.
   #[inline]
-  pub const fn num_days(&self) -> i64 {
-    self.num_seconds() / SECS_PER_DAY
+  pub const fn num_days(self) -> i64 {
+    self.num_seconds().wrapping_div(SECS_PER_DAY)
   }
 
+  #[must_use]
   /// Returns the total number of whole hours in the `TimeDelta`.
   #[inline]
-  pub const fn num_hours(&self) -> i64 {
-    self.num_seconds() / SECS_PER_HOUR
+  pub const fn num_hours(self) -> i64 {
+    self.num_seconds().wrapping_div(SECS_PER_HOUR)
   }
 
+  #[must_use]
   /// Returns the total number of whole minutes in the `TimeDelta`.
   #[inline]
-  pub const fn num_minutes(&self) -> i64 {
-    self.num_seconds() / SECS_PER_MINUTE
+  pub const fn num_minutes(self) -> i64 {
+    self.num_seconds().wrapping_div(SECS_PER_MINUTE)
   }
 
+  #[must_use]
   /// Returns the total number of whole seconds in the `TimeDelta`.
-  pub const fn num_seconds(&self) -> i64 {
+  pub const fn num_seconds(self) -> i64 {
     // If secs is negative, nanos should be subtracted from the duration.
     if self.secs < 0 && self.nanos > 0 {
-      self.secs + 1
+      self.secs.saturating_add(1)
     } else {
       self.secs
     }
   }
 
+  #[must_use]
   /// Returns the fractional number of seconds in the `TimeDelta`.
-  pub fn as_seconds_f64(self) -> f64 {
-    self.secs as f64 + self.nanos as f64 / NANOS_PER_SEC as f64
+  pub const fn as_seconds_f64(self) -> f64 {
+    let magnitude = self.unsigned_magnitude().as_secs_f64();
+    magnitude.copysign(if self.secs.is_negative() { -1.0 } else { 1.0 })
   }
 
+  #[must_use]
   /// Returns the fractional number of seconds in the `TimeDelta`.
-  pub fn as_seconds_f32(self) -> f32 {
-    self.secs as f32 + self.nanos as f32 / NANOS_PER_SEC as f32
+  pub const fn as_seconds_f32(self) -> f32 {
+    let magnitude = self.unsigned_magnitude().as_secs_f32();
+    magnitude.copysign(if self.secs.is_negative() { -1.0 } else { 1.0 })
   }
 
+  #[must_use]
   /// Returns the total number of whole milliseconds in the `TimeDelta`.
-  pub const fn num_milliseconds(&self) -> i64 {
-    // A proper TimeDelta will not overflow, because MIN and MAX are defined such
-    // that the range is within the bounds of an i64, from -i64::MAX through to
-    // +i64::MAX inclusive. Notably, i64::MIN is excluded from this range.
-    let secs_part = self.num_seconds() * MILLIS_PER_SEC;
-    let nanos_part = self.subsec_nanos() / NANOS_PER_MILLI;
-    secs_part + nanos_part as i64
+  pub const fn num_milliseconds(self) -> i64 {
+    // Both terms have the same sign and their sum fits by the millisecond range invariant.
+    self
+      .num_seconds()
+      .saturating_mul(MILLIS_PER_SEC)
+      .saturating_add(wide_i32(self.subsec_nanos()).wrapping_div(1_000_000))
   }
 
+  #[must_use]
   /// Returns the number of milliseconds in the fractional part of the duration.
   ///
   /// This is the number of milliseconds such that
   /// `subsec_millis() + num_seconds() * 1_000` is the truncated number of
   /// milliseconds in the duration.
-  pub const fn subsec_millis(&self) -> i32 {
-    self.subsec_nanos() / NANOS_PER_MILLI
+  pub const fn subsec_millis(self) -> i32 {
+    self.subsec_nanos().wrapping_div(NANOS_PER_MILLI)
   }
 
+  #[must_use]
   /// Returns the total number of whole microseconds in the `TimeDelta`,
   /// or `None` on overflow (exceeding 2^63 microseconds in either direction).
-  pub const fn num_microseconds(&self) -> Option<i64> {
-    let secs_part = try_opt!(self.num_seconds().checked_mul(MICROS_PER_SEC));
-    let nanos_part = self.subsec_nanos() / NANOS_PER_MICRO;
-    secs_part.checked_add(nanos_part as i64)
+  pub const fn num_microseconds(self) -> Option<i64> {
+    self.checked_ticks(MICROS_PER_SEC, 1_000)
   }
 
+  #[must_use]
   /// Returns the number of microseconds in the fractional part of the duration.
   ///
   /// This is the number of microseconds such that
   /// `subsec_micros() + num_seconds() * 1_000_000` is the truncated number of
   /// microseconds in the duration.
-  pub const fn subsec_micros(&self) -> i32 {
-    self.subsec_nanos() / NANOS_PER_MICRO
+  pub const fn subsec_micros(self) -> i32 {
+    self.subsec_nanos().wrapping_div(NANOS_PER_MICRO)
   }
 
+  #[must_use]
   /// Returns the total number of whole nanoseconds in the `TimeDelta`,
   /// or `None` on overflow (exceeding 2^63 nanoseconds in either direction).
-  pub const fn num_nanoseconds(&self) -> Option<i64> {
-    let secs_part = try_opt!(self.num_seconds().checked_mul(NANOS_PER_SEC as i64));
-    let nanos_part = self.subsec_nanos();
-    secs_part.checked_add(nanos_part as i64)
+  pub const fn num_nanoseconds(self) -> Option<i64> {
+    self.checked_ticks(1_000_000_000, 1)
   }
 
+  /// Add the signed fractional ticks only after the whole-second contribution fits.
+  const fn checked_ticks(self, per_second: i64, nanos_per_tick: i64) -> Option<i64> {
+    let whole = try_opt!(self.num_seconds().checked_mul(per_second));
+    whole.checked_add(try_opt!(wide_i32(self.subsec_nanos()).checked_div(nanos_per_tick)))
+  }
+
+  #[must_use]
   /// Returns the number of nanoseconds in the fractional part of the duration.
   ///
   /// This is the number of nanoseconds such that
   /// `subsec_nanos() + num_seconds() * 1_000_000_000` is the total number of
   /// nanoseconds in the `TimeDelta`.
-  pub const fn subsec_nanos(&self) -> i32 {
+  pub const fn subsec_nanos(self) -> i32 {
     if self.secs < 0 && self.nanos > 0 {
-      self.nanos - NANOS_PER_SEC
+      self.nanos.saturating_sub(NANOS_PER_SEC)
     } else {
       self.nanos
     }
@@ -410,239 +364,194 @@ impl TimeDelta {
 
   /// Add two `TimeDelta`s, returning `None` if overflow occurred.
   #[must_use]
-  pub const fn checked_add(&self, rhs: &TimeDelta) -> Option<TimeDelta> {
-    // No overflow checks here because we stay comfortably within the range of an `i64`.
-    // Range checks happen in `TimeDelta::new`.
-    let mut secs = self.secs + rhs.secs;
-    let mut nanos = self.nanos + rhs.nanos;
+  #[allow(
+    clippy::single_call_fn,
+    reason = "owns checked duration addition for callers and shares the overflow contract with the addition operator and iterator sum"
+  )]
+  pub const fn checked_add(self, rhs: Self) -> Option<Self> {
+    let mut secs = try_opt!(self.secs.checked_add(rhs.secs));
+    let mut nanos = try_opt!(self.nanos.checked_add(rhs.nanos));
     if nanos >= NANOS_PER_SEC {
-      nanos -= NANOS_PER_SEC;
-      secs += 1;
+      nanos = try_opt!(nanos.checked_sub(NANOS_PER_SEC));
+      secs = try_opt!(secs.checked_add(1));
     }
-    TimeDelta::new(secs, nanos as u32)
+    Self::new(secs, nanos.cast_unsigned())
   }
 
   /// Subtract two `TimeDelta`s, returning `None` if overflow occurred.
   #[must_use]
-  pub const fn checked_sub(&self, rhs: &TimeDelta) -> Option<TimeDelta> {
-    // No overflow checks here because we stay comfortably within the range of an `i64`.
-    // Range checks happen in `TimeDelta::new`.
-    let mut secs = self.secs - rhs.secs;
-    let mut nanos = self.nanos - rhs.nanos;
+  pub const fn checked_sub(self, rhs: Self) -> Option<Self> {
+    let mut secs = try_opt!(self.secs.checked_sub(rhs.secs));
+    let mut nanos = try_opt!(self.nanos.checked_sub(rhs.nanos));
     if nanos < 0 {
-      nanos += NANOS_PER_SEC;
-      secs -= 1;
+      nanos = try_opt!(nanos.checked_add(NANOS_PER_SEC));
+      secs = try_opt!(secs.checked_sub(1));
     }
-    TimeDelta::new(secs, nanos as u32)
+    Self::new(secs, nanos.cast_unsigned())
   }
 
   /// Multiply a `TimeDelta` with a i32, returning `None` if overflow occurred.
   #[must_use]
-  pub const fn checked_mul(&self, rhs: i32) -> Option<TimeDelta> {
-    // Multiply nanoseconds as i64, because it cannot overflow that way.
-    let total_nanos = self.nanos as i64 * rhs as i64;
-    let (extra_secs, nanos) = div_mod_floor_64(total_nanos, NANOS_PER_SEC as i64);
-    // Multiply seconds as i128 to prevent overflow
-    let secs: i128 = self.secs as i128 * rhs as i128 + extra_secs as i128;
-    if secs <= i64::MIN as i128 || secs >= i64::MAX as i128 {
-      return None;
-    };
-    Some(TimeDelta {
-      secs:  secs as i64,
-      nanos: nanos as i32,
-    })
+  pub const fn checked_mul(self, rhs: i32) -> Option<Self> {
+    let magnitude = try_opt!(self.unsigned_magnitude().checked_mul(rhs.unsigned_abs()));
+    Self::from_magnitude(magnitude, self.secs.is_negative() != rhs.is_negative())
   }
 
   /// Divide a `TimeDelta` with a i32, returning `None` if dividing by 0.
   #[must_use]
-  pub const fn checked_div(&self, rhs: i32) -> Option<TimeDelta> {
-    if rhs == 0 {
-      return None;
-    }
-    let secs = self.secs / rhs as i64;
-    let carry = self.secs % rhs as i64;
-    let extra_nanos = carry * NANOS_PER_SEC as i64 / rhs as i64;
-    let nanos = self.nanos / rhs + extra_nanos as i32;
-
-    let (secs, nanos) = match nanos {
-      i32::MIN..=-1 => (secs - 1, nanos + NANOS_PER_SEC),
-      NANOS_PER_SEC..=i32::MAX => (secs + 1, nanos - NANOS_PER_SEC),
-      _ => (secs, nanos),
-    };
-
-    Some(TimeDelta {
-      secs,
-      nanos,
-    })
+  pub const fn checked_div(self, rhs: i32) -> Option<Self> {
+    let magnitude = try_opt!(self.unsigned_magnitude().checked_div(rhs.unsigned_abs()));
+    Self::from_magnitude(magnitude, self.secs.is_negative() != rhs.is_negative())
   }
 
+  #[must_use]
   /// Returns the `TimeDelta` as an absolute (non-negative) value.
   #[inline]
-  pub const fn abs(&self) -> TimeDelta {
-    if self.secs < 0 && self.nanos != 0 {
-      TimeDelta {
-        secs:  (self.secs + 1).abs(),
-        nanos: NANOS_PER_SEC - self.nanos,
-      }
-    } else {
-      TimeDelta {
-        secs:  self.secs.abs(),
-        nanos: self.nanos,
-      }
-    }
+  pub const fn abs(self) -> Self {
+    if self.secs.is_negative() { self.negated() } else { self }
   }
 
+  #[must_use]
   /// The minimum possible `TimeDelta`: `-i64::MAX` milliseconds.
   #[deprecated(since = "0.4.39", note = "Use `TimeDelta::MIN` instead")]
   #[inline]
-  pub const fn min_value() -> TimeDelta {
-    MIN
+  pub const fn min_value() -> Self {
+    Self::MIN
   }
 
+  #[must_use]
   /// The maximum possible `TimeDelta`: `i64::MAX` milliseconds.
   #[deprecated(since = "0.4.39", note = "Use `TimeDelta::MAX` instead")]
   #[inline]
-  pub const fn max_value() -> TimeDelta {
-    MAX
+  pub const fn max_value() -> Self {
+    Self::MAX
   }
 
+  #[must_use]
   /// A `TimeDelta` where the stored seconds and nanoseconds are equal to zero.
   #[inline]
-  pub const fn zero() -> TimeDelta {
-    TimeDelta {
+  #[allow(
+    clippy::single_call_fn,
+    reason = "exposes the additive identity to const callers and initializes checked sums with the same value"
+  )]
+  pub const fn zero() -> Self {
+    Self {
       secs: 0, nanos: 0
     }
   }
 
+  #[must_use]
   /// Returns `true` if the `TimeDelta` equals `TimeDelta::zero()`.
   #[inline]
-  pub const fn is_zero(&self) -> bool {
+  pub const fn is_zero(self) -> bool {
     self.secs == 0 && self.nanos == 0
   }
 
-  /// Creates a `TimeDelta` object from `std::time::Duration`
+  /// Creates a `TimeDelta` from a standard library duration.
   ///
-  /// This function errors when original duration is larger than the maximum
-  /// value supported for this type.
-  pub const fn from_std(duration: Duration) -> Result<TimeDelta, OutOfRangeError> {
-    // We need to check secs as u64 before coercing to i64
-    if duration.as_secs() > MAX.secs as u64 {
-      return Err(OutOfRangeError(()));
-    }
-    match TimeDelta::new(duration.as_secs() as i64, duration.subsec_nanos()) {
-      Some(d) => Ok(d),
+  /// # Errors
+  ///
+  /// Returns `OutOfRangeError` when the duration exceeds `TimeDelta::MAX`.
+  pub const fn from_std(duration: Duration) -> Result<Self, OutOfRangeError> {
+    match Self::from_magnitude(duration, false) {
+      Some(span) => Ok(span),
       None => Err(OutOfRangeError(())),
     }
   }
 
-  /// Creates a `std::time::Duration` object from a `TimeDelta`.
+  /// Converts a nonnegative span into a standard library duration.
   ///
-  /// This function errors when duration is less than zero. As standard
-  /// library implementation is limited to non-negative values.
-  pub const fn to_std(&self) -> Result<Duration, OutOfRangeError> {
+  /// # Errors
+  ///
+  /// Returns `OutOfRangeError` for a negative span.
+  #[allow(
+    clippy::single_call_fn,
+    reason = "provides the public conversion to an unsigned standard duration and owns the negative-span check"
+  )]
+  pub const fn to_std(self) -> Result<Duration, OutOfRangeError> {
     if self.secs < 0 {
       return Err(OutOfRangeError(()));
     }
-    Ok(Duration::new(self.secs as u64, self.nanos as u32))
+    Ok(Duration::new(self.secs.cast_unsigned(), self.nanos.cast_unsigned()))
   }
 
-  /// This duplicates `Neg::neg` because trait methods can't be const yet.
-  pub(crate) const fn neg(self) -> TimeDelta {
-    let (secs_diff, nanos) = match self.nanos {
-      0 => (0, 0),
-      nanos => (1, NANOS_PER_SEC - nanos),
-    };
-    TimeDelta {
-      secs: -self.secs - secs_diff,
-      nanos,
+  /// Reverse the sign while keeping a nonnegative fractional part.
+  pub(crate) const fn negated(self) -> Self {
+    if self.nanos == 0 {
+      Self {
+        secs:  self.secs.saturating_neg(),
+        nanos: 0,
+      }
+    } else {
+      Self {
+        secs:  self.secs.saturating_add(1).saturating_neg(),
+        nanos: NANOS_PER_SEC.saturating_sub(self.nanos),
+      }
     }
   }
 
   /// The minimum possible `TimeDelta`: `-i64::MAX` milliseconds.
-  pub const MIN: Self = MIN;
+  pub const MIN: Self = Self::MAX.negated();
 
   /// The maximum possible `TimeDelta`: `i64::MAX` milliseconds.
-  pub const MAX: Self = MAX;
+  pub const MAX: Self = Self::from_bounded_magnitude(MAX_MAGNITUDE, false);
 }
 
 impl Neg for TimeDelta {
-  type Output = TimeDelta;
+  type Output = Self;
 
   #[inline]
-  #[track_caller]
-  fn neg(self) -> TimeDelta {
-    let (secs_diff, nanos) = match self.nanos {
-      0 => (0, 0),
-      nanos => (1, NANOS_PER_SEC - nanos),
-    };
-    TimeDelta {
-      secs: -self.secs - secs_diff,
-      nanos,
-    }
+  fn neg(self) -> Self {
+    self.negated()
   }
 }
 
+/// Addition reports an unrepresentable sum as `None`.
 impl Add for TimeDelta {
-  type Output = TimeDelta;
+  type Output = Option<Self>;
 
-  #[track_caller]
-  fn add(self, rhs: TimeDelta) -> TimeDelta {
-    self.checked_add(&rhs).expect("`TimeDelta + TimeDelta` overflowed")
+  fn add(self, rhs: Self) -> Self::Output {
+    self.checked_add(rhs)
   }
 }
 
+/// Subtraction reports an unrepresentable difference as `None`.
 impl Sub for TimeDelta {
-  type Output = TimeDelta;
+  type Output = Option<Self>;
 
-  #[track_caller]
-  fn sub(self, rhs: TimeDelta) -> TimeDelta {
-    self.checked_sub(&rhs).expect("`TimeDelta - TimeDelta` overflowed")
+  fn sub(self, rhs: Self) -> Self::Output {
+    self.checked_sub(rhs)
   }
 }
 
-impl AddAssign for TimeDelta {
-  #[track_caller]
-  fn add_assign(&mut self, rhs: TimeDelta) {
-    let new = self.checked_add(&rhs).expect("`TimeDelta + TimeDelta` overflowed");
-    *self = new;
-  }
-}
-
-impl SubAssign for TimeDelta {
-  #[track_caller]
-  fn sub_assign(&mut self, rhs: TimeDelta) {
-    let new = self.checked_sub(&rhs).expect("`TimeDelta - TimeDelta` overflowed");
-    *self = new;
-  }
-}
-
+/// Multiplication respects the symmetric millisecond range of `TimeDelta`.
 impl Mul<i32> for TimeDelta {
-  type Output = TimeDelta;
+  type Output = Option<Self>;
 
-  #[track_caller]
-  fn mul(self, rhs: i32) -> TimeDelta {
-    self.checked_mul(rhs).expect("`TimeDelta * i32` overflowed")
+  fn mul(self, rhs: i32) -> Self::Output {
+    self.checked_mul(rhs)
   }
 }
 
+/// Division truncates toward zero at nanosecond precision. A zero divisor yields `None`.
 impl Div<i32> for TimeDelta {
-  type Output = TimeDelta;
+  type Output = Option<Self>;
 
-  #[track_caller]
-  fn div(self, rhs: i32) -> TimeDelta {
-    self.checked_div(rhs).expect("`i32` is zero")
+  fn div(self, rhs: i32) -> Self::Output {
+    self.checked_div(rhs)
   }
 }
 
-impl<'a> core::iter::Sum<&'a TimeDelta> for TimeDelta {
-  fn sum<I: Iterator<Item = &'a TimeDelta>>(iter: I) -> TimeDelta {
-    iter.fold(TimeDelta::zero(), |acc, x| acc + *x)
+/// Sum signed spans in iteration order and stop at the first unrepresentable partial sum.
+impl Sum<TimeDelta> for Option<TimeDelta> {
+  fn sum<Spans: Iterator<Item = TimeDelta>>(mut spans: Spans) -> Self {
+    spans.try_fold(TimeDelta::zero(), TimeDelta::checked_add)
   }
 }
 
-impl core::iter::Sum<TimeDelta> for TimeDelta {
-  fn sum<I: Iterator<Item = TimeDelta>>(iter: I) -> TimeDelta {
-    iter.fold(TimeDelta::zero(), |acc, x| acc + x)
+impl<'a> Sum<&'a TimeDelta> for Option<TimeDelta> {
+  fn sum<Spans: Iterator<Item = &'a TimeDelta>>(spans: Spans) -> Self {
+    spans.copied().sum()
   }
 }
 
@@ -650,36 +559,23 @@ impl fmt::Display for TimeDelta {
   /// Format a `TimeDelta` using the [ISO 8601] format
   ///
   /// [ISO 8601]: https://en.wikipedia.org/wiki/ISO_8601#Durations
-  fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-    // technically speaking, negative duration is not valid ISO 8601,
-    // but we need to print it anyway.
-    let (abs, sign) = if self.secs < 0 { (-*self, "-") } else { (*self, "") };
-
-    write!(f, "{sign}P")?;
-    // Plenty of ways to encode an empty string. `P0D` is short and not too strange.
-    if abs.secs == 0 && abs.nanos == 0 {
-      return f.write_str("0D");
+  fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+    if self.is_zero() {
+      return formatter.write_str("P0D");
     }
-
-    f.write_fmt(format_args!("T{}", abs.secs))?;
-
-    if abs.nanos > 0 {
-      // Count the number of significant digits, while removing all trailing zero's.
-      let mut figures = 9usize;
-      let mut fraction_digits = abs.nanos;
-      loop {
-        let div = fraction_digits / 10;
-        let last_digit = fraction_digits % 10;
-        if last_digit != 0 {
-          break;
-        }
-        fraction_digits = div;
-        figures -= 1;
+    let sign = if self.secs.is_negative() { "-" } else { "" };
+    let magnitude = self.unsigned_magnitude();
+    write!(formatter, "{sign}PT{}", magnitude.as_secs())?;
+    let mut fraction = magnitude.subsec_nanos();
+    if fraction != 0 {
+      let mut width = 9_usize;
+      while fraction.is_multiple_of(10) {
+        fraction = fraction.div_euclid(10);
+        width = width.saturating_sub(1);
       }
-      f.write_fmt(format_args!(".{fraction_digits:0figures$}"))?;
+      write!(formatter, ".{fraction:0width$}")?;
     }
-    f.write_str("S")?;
-    Ok(())
+    formatter.write_str("S")
   }
 }
 
@@ -690,51 +586,40 @@ impl fmt::Display for TimeDelta {
 /// *seconds*, while this module supports signed range of up to
 /// `i64::MAX` of *milliseconds*.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct OutOfRangeError(());
 
+#[cfg(feature = "defmt")]
+impl defmt::Format for OutOfRangeError {
+  fn format(&self, formatter: defmt::Formatter<'_>) {
+    defmt::write!(formatter, "OutOfRangeError(())");
+  }
+}
+
 impl fmt::Display for OutOfRangeError {
-  fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-    write!(f, "Source duration value is out of range for the target type")
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.write_str("Source duration value is out of range for the target type")
   }
 }
 
 #[cfg(any(feature = "std", feature = "core-error"))]
 impl Error for OutOfRangeError {
-  #[allow(deprecated)]
-  fn description(&self) -> &str {
+  fn description(&self) -> &'static str {
     "out of range error"
   }
 }
 
-#[inline]
-const fn div_mod_floor_64(this: i64, other: i64) -> (i64, i64) {
-  (this.div_euclid(other), this.rem_euclid(other))
-}
-
 #[cfg(all(feature = "arbitrary", feature = "std"))]
 impl arbitrary::Arbitrary<'_> for TimeDelta {
-  fn arbitrary(u: &mut arbitrary::Unstructured) -> arbitrary::Result<TimeDelta> {
-    const MIN_SECS: i64 = -i64::MAX / MILLIS_PER_SEC - 1;
-    const MAX_SECS: i64 = i64::MAX / MILLIS_PER_SEC;
-
-    let secs: i64 = u.int_in_range(MIN_SECS..=MAX_SECS)?;
-    let nanos: i32 = u.int_in_range(0..=(NANOS_PER_SEC - 1))?;
-    let duration = TimeDelta {
-      secs,
-      nanos,
-    };
-
-    if duration < MIN || duration > MAX {
-      Err(arbitrary::Error::IncorrectFormat)
-    } else {
-      Ok(duration)
-    }
+  fn arbitrary(input: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Self> {
+    let secs = input.int_in_range(Self::MIN.secs..=Self::MAX.secs)?;
+    let nanos = input.int_in_range(0_u32..=999_999_999)?;
+    Self::new(secs, nanos).ok_or(arbitrary::Error::IncorrectFormat)
   }
 }
 
 #[cfg(feature = "serde")]
 mod serde {
+  //! Signed durations use the pair of floor seconds and subsecond nanoseconds on the wire.
   use serde::Deserialize;
   use serde::Deserializer;
   use serde::Serialize;
@@ -752,701 +637,580 @@ mod serde {
   impl<'de> Deserialize<'de> for TimeDelta {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
       let (secs, nanos) = <(i64, i32) as Deserialize>::deserialize(deserializer)?;
-      TimeDelta::new(secs, nanos as u32).ok_or(Error::custom("TimeDelta out of bounds"))
+      u32::try_from(nanos)
+        .ok()
+        .and_then(|fraction| Self::new(secs, fraction))
+        .ok_or_else(|| Error::custom("TimeDelta out of bounds"))
     }
   }
 
   #[cfg(test)]
   mod tests {
-    use super::super::MAX;
+    //! The JSON tuple preserves floor seconds and a nonnegative nanosecond fraction.
+    use serde::Deserialize as _;
+    use serde_json::Value;
+    use strict_test_support::ensure_that;
+
     use super::TimeDelta;
 
-    #[test]
-    fn test_serde() {
-      let duration = TimeDelta::new(123, 456).unwrap();
-      assert_eq!(
-        serde_json::from_value::<TimeDelta>(serde_json::to_value(duration).unwrap()).unwrap(),
-        duration
-      );
-    }
+    /// Keep the original duration, expected wire value, encoding and round trip.
+    type RoundTrip = (TimeDelta, Value, serde_json::Result<Value>, Option<serde_json::Result<TimeDelta>>);
 
     #[test]
-    #[should_panic(expected = "TimeDelta out of bounds")]
-    fn test_serde_oob_panic() {
-      let _ = serde_json::from_value::<TimeDelta>(serde_json::json!([MAX.secs + 1, 0])).unwrap();
+    fn json_preserves_floor_seconds_and_nanoseconds() -> crate::PredicateTest<[RoundTrip; 5]> {
+      let cases = [
+        (TimeDelta::zero(), [0, 0]),
+        (TimeDelta::nanoseconds(123_000_000_456), [123, 456]),
+        (TimeDelta::nanoseconds(-1), [-1, 999_999_999]),
+        (TimeDelta::MIN, [-9_223_372_036_854_776, 193_000_000]),
+        (TimeDelta::MAX, [9_223_372_036_854_775, 807_000_000]),
+      ]
+      .map(|(span, fields): (TimeDelta, [i64; 2])| {
+        let expected = Value::Array(fields.map(Value::from).into());
+        let encoded = serde_json::to_value(span);
+        let decoded = encoded.as_ref().ok().map(TimeDelta::deserialize);
+        (span, expected, encoded, decoded)
+      });
+      let round_trips = |&(span, ref expected, ref encoded, ref decoded): &RoundTrip| {
+        encoded.as_ref().is_ok_and(|wire| wire == expected) && matches!(*decoded, Some(Ok(value)) if value == span)
+      };
+      ensure_that(cases, "signed spans keep both tuple fields", |rows| rows.iter().all(round_trips))
+        .map(drop)
+        .map_err(Box::new)
+    }
+
+    /// Each invalid wire value and the native decoder result.
+    type InvalidTuple = (Value, serde_json::Result<TimeDelta>);
+
+    #[test]
+    fn json_rejects_invalid_fractions_and_out_of_range_spans() -> crate::PredicateTest<[InvalidTuple; 5]> {
+      let cases = [
+        [0_i64, -1],
+        [0, 1_000_000_000],
+        [9_223_372_036_854_776, 0],
+        [9_223_372_036_854_775, 807_000_001],
+        [-9_223_372_036_854_776, 192_999_999],
+      ]
+      .map(|fields| {
+        let wire = Value::Array(fields.map(Value::from).into());
+        let decoded = TimeDelta::deserialize(&wire);
+        (wire, decoded)
+      });
+      let rejected = |sample: &InvalidTuple| {
+        sample
+          .1
+          .as_ref()
+          .is_err_and(|error| error.is_data() && error.to_string() == "TimeDelta out of bounds")
+      };
+      ensure_that(cases, "invalid duration tuples return a data error", |rows| {
+        rows.iter().all(rejected)
+      })
+      .map(drop)
+      .map_err(Box::new)
     }
   }
 }
 
 #[cfg(test)]
 mod tests {
+  //! Signed duration arithmetic, conversions, formatting, and boundary tests.
   use core::time::Duration;
 
-  use super::MAX;
-  use super::MIN;
+  use strict_test_support::PredicateFailure;
+  use strict_test_support::ensure_eq;
+  use strict_test_support::ensure_that;
+
   use super::OutOfRangeError;
   use super::TimeDelta;
-  use crate::expect;
+  #[cfg(feature = "rkyv-validation")]
+  use crate::rkyv::ArchiveFailure;
+  #[cfg(feature = "rkyv-validation")]
+  use crate::rkyv::check_archives;
 
+  #[cfg(all(feature = "arbitrary", feature = "std"))]
   #[test]
-  fn test_duration() {
-    let days = |d| TimeDelta::try_days(d).unwrap();
-    let seconds = |s| TimeDelta::try_seconds(s).unwrap();
+  fn arbitrary_duration_validates_the_pair_at_the_lower_limit() -> crate::ComparisonTest<[arbitrary::Result<TimeDelta>; 2]> {
+    use arbitrary::Arbitrary as _;
+    use arbitrary::Error;
+    use arbitrary::Unstructured;
 
-    assert!(seconds(1) != TimeDelta::zero());
-    assert_eq!(seconds(1) + seconds(2), seconds(3));
-    assert_eq!(seconds(86_399) + seconds(4), days(1) + seconds(3));
-    assert_eq!(days(10) - seconds(1000), seconds(863_000));
-    assert_eq!(days(10) - seconds(1_000_000), seconds(-136_000));
-    assert_eq!(
-      days(2) + seconds(86_399) + TimeDelta::nanoseconds(1_234_567_890),
-      days(3) + TimeDelta::nanoseconds(234_567_890)
-    );
-    assert_eq!(-days(3), days(-3));
-    assert_eq!(-(days(3) + seconds(70)), days(-4) + seconds(86_400 - 70));
-
-    let mut d = TimeDelta::default();
-    d += TimeDelta::try_minutes(1).unwrap();
-    d -= seconds(30);
-    assert_eq!(d, seconds(30));
+    // Empty entropy chooses the smallest floor second with zero nanoseconds, outside the
+    // symmetric range. An offset of one in the seconds field chooses the first whole second
+    // within that range. Both fixtures choose zero for the fraction.
+    let entropy: [&[u8]; 2] = [&[], &[0, 0, 0, 0, 0, 0, 1]];
+    let readings = entropy.map(|bytes| TimeDelta::arbitrary(&mut Unstructured::new(bytes)));
+    let first_whole = TimeDelta::try_seconds(-9_223_372_036_854_775).ok_or(Error::IncorrectFormat);
+    ensure_eq(
+      readings,
+      [Err(Error::IncorrectFormat), first_whole],
+      "the arbitrary decoder respects the signed duration limit",
+    )
+    .map(drop)
+    .map_err(Box::new)
   }
 
-  #[test]
-  fn test_duration_num_days() {
-    assert_eq!(TimeDelta::zero().num_days(), 0);
-    assert_eq!(TimeDelta::try_days(1).unwrap().num_days(), 1);
-    assert_eq!(TimeDelta::try_days(-1).unwrap().num_days(), -1);
-    assert_eq!(TimeDelta::try_seconds(86_399).unwrap().num_days(), 0);
-    assert_eq!(TimeDelta::try_seconds(86_401).unwrap().num_days(), 1);
-    assert_eq!(TimeDelta::try_seconds(-86_399).unwrap().num_days(), 0);
-    assert_eq!(TimeDelta::try_seconds(-86_401).unwrap().num_days(), -1);
-    assert_eq!(TimeDelta::try_days(i32::MAX as i64).unwrap().num_days(), i32::MAX as i64);
-    assert_eq!(TimeDelta::try_days(i32::MIN as i64).unwrap().num_days(), i32::MIN as i64);
+  /// Exact mathematical nanoseconds represented by the two archive fields.
+  fn raw_nanos(span: TimeDelta) -> i128 {
+    i128::from(span.secs)
+      .saturating_mul(1_000_000_000)
+      .saturating_add(i128::from(span.nanos))
   }
 
-  #[test]
-  fn test_duration_num_seconds() {
-    assert_eq!(TimeDelta::zero().num_seconds(), 0);
-    assert_eq!(TimeDelta::try_seconds(1).unwrap().num_seconds(), 1);
-    assert_eq!(TimeDelta::try_seconds(-1).unwrap().num_seconds(), -1);
-    assert_eq!(TimeDelta::try_milliseconds(999).unwrap().num_seconds(), 0);
-    assert_eq!(TimeDelta::try_milliseconds(1001).unwrap().num_seconds(), 1);
-    assert_eq!(TimeDelta::try_milliseconds(-999).unwrap().num_seconds(), 0);
-    assert_eq!(TimeDelta::try_milliseconds(-1001).unwrap().num_seconds(), -1);
+  /// Reference range in nanoseconds from the documented symmetric millisecond limit.
+  fn representable(total: i128) -> Option<i128> {
+    let limit = i128::from(i64::MAX).saturating_mul(1_000_000);
+    (total.unsigned_abs() <= limit.unsigned_abs()).then_some(total)
   }
 
-  #[test]
-  fn test_duration_seconds_max_allowed() {
-    let duration = TimeDelta::try_seconds(i64::MAX / 1_000).unwrap();
-    assert_eq!(duration.num_seconds(), i64::MAX / 1_000);
-    assert_eq!(
-      duration.secs as i128 * 1_000_000_000 + duration.nanos as i128,
-      i64::MAX as i128 / 1_000 * 1_000_000_000
-    );
+  /// Native public projections of a span, retained alongside its original representation.
+  #[derive(Debug)]
+  struct Counts {
+    /// Span producing these measurements.
+    span:     TimeDelta,
+    /// Whole weeks, days, hours, minutes, seconds, and milliseconds.
+    whole:    [i64; 6],
+    /// Whole microseconds and nanoseconds if each count fits.
+    fine:     [Option<i64>; 2],
+    /// Signed subsecond milliseconds, microseconds, and nanoseconds.
+    fraction: [i32; 3],
   }
 
-  #[test]
-  fn test_duration_seconds_max_overflow() {
-    assert!(TimeDelta::try_seconds(i64::MAX / 1_000 + 1).is_none());
+  impl Counts {
+    /// Observe every public integer projection.
+    fn of(span: TimeDelta) -> Self {
+      Self {
+        span,
+        whole: [
+          span.num_weeks(),
+          span.num_days(),
+          span.num_hours(),
+          span.num_minutes(),
+          span.num_seconds(),
+          span.num_milliseconds(),
+        ],
+        fine: [span.num_microseconds(), span.num_nanoseconds()],
+        fraction: [span.subsec_millis(), span.subsec_micros(), span.subsec_nanos()],
+      }
+    }
+
+    /// Compare floor-normalized storage and truncating getters with a wide integer oracle.
+    fn matches(&self, total: i128) -> bool {
+      let units = [
+        604_800_000_000_000, 86_400_000_000_000, 3_600_000_000_000, 60_000_000_000, 1_000_000_000, 1_000_000,
+      ];
+      let remainder = total.checked_rem(1_000_000_000);
+      raw_nanos(self.span) == total
+        && (0..1_000_000_000).contains(&self.span.nanos)
+        && self
+          .whole
+          .iter()
+          .zip(units)
+          .all(|(&actual, unit)| Some(i128::from(actual)) == total.checked_div(unit))
+        && self.fine
+          == [
+            total.checked_div(1_000).and_then(|count| i64::try_from(count).ok()),
+            i64::try_from(total).ok(),
+          ]
+        && self
+          .fraction
+          .iter()
+          .zip([1_000_000, 1_000, 1])
+          .all(|(&actual, unit)| Some(i128::from(actual)) == remainder.and_then(|part| part.checked_div(unit)))
+    }
   }
 
-  #[test]
-  #[should_panic(expected = "TimeDelta::seconds out of bounds")]
-  fn test_duration_seconds_max_overflow_panic() {
-    let _ = TimeDelta::seconds(i64::MAX / 1_000 + 1);
-  }
+  /// Unit, input, observed span and expected mathematical nanoseconds.
+  type Constructions = Vec<(&'static str, i64, Option<Counts>, Option<i128>)>;
+  /// A constructor and the nanoseconds represented by one unit.
+  type Constructor = (&'static str, i128, fn(i64) -> Option<TimeDelta>);
 
   #[test]
-  fn test_duration_seconds_min_allowed() {
-    let duration = TimeDelta::try_seconds(i64::MIN / 1_000).unwrap(); // Same as -i64::MAX / 1_000 due to rounding
-    assert_eq!(duration.num_seconds(), i64::MIN / 1_000); // Same as -i64::MAX / 1_000 due to rounding
-    assert_eq!(
-      duration.secs as i128 * 1_000_000_000 + duration.nanos as i128,
-      -i64::MAX as i128 / 1_000 * 1_000_000_000
-    );
-  }
-
-  #[test]
-  fn test_duration_seconds_min_underflow() {
-    assert!(TimeDelta::try_seconds(-i64::MAX / 1_000 - 1).is_none());
-  }
-
-  #[test]
-  #[should_panic(expected = "TimeDelta::seconds out of bounds")]
-  fn test_duration_seconds_min_underflow_panic() {
-    let _ = TimeDelta::seconds(-i64::MAX / 1_000 - 1);
-  }
-
-  #[test]
-  fn test_duration_as_seconds_f64() {
-    assert_eq!(TimeDelta::seconds(1).as_seconds_f64(), 1.0);
-    assert_eq!(TimeDelta::seconds(-1).as_seconds_f64(), -1.0);
-    assert_eq!(TimeDelta::seconds(100).as_seconds_f64(), 100.0);
-    assert_eq!(TimeDelta::seconds(-100).as_seconds_f64(), -100.0);
-
-    assert_eq!(TimeDelta::milliseconds(500).as_seconds_f64(), 0.5);
-    assert_eq!(TimeDelta::milliseconds(-500).as_seconds_f64(), -0.5);
-    assert_eq!(TimeDelta::milliseconds(1_500).as_seconds_f64(), 1.5);
-    assert_eq!(TimeDelta::milliseconds(-1_500).as_seconds_f64(), -1.5);
-  }
-
-  #[test]
-  fn test_duration_as_seconds_f32() {
-    assert_eq!(TimeDelta::seconds(1).as_seconds_f32(), 1.0);
-    assert_eq!(TimeDelta::seconds(-1).as_seconds_f32(), -1.0);
-    assert_eq!(TimeDelta::seconds(100).as_seconds_f32(), 100.0);
-    assert_eq!(TimeDelta::seconds(-100).as_seconds_f32(), -100.0);
-
-    assert_eq!(TimeDelta::milliseconds(500).as_seconds_f32(), 0.5);
-    assert_eq!(TimeDelta::milliseconds(-500).as_seconds_f32(), -0.5);
-    assert_eq!(TimeDelta::milliseconds(1_500).as_seconds_f32(), 1.5);
-    assert_eq!(TimeDelta::milliseconds(-1_500).as_seconds_f32(), -1.5);
-  }
-
-  #[test]
-  fn test_duration_subsec_nanos() {
-    assert_eq!(TimeDelta::zero().subsec_nanos(), 0);
-    assert_eq!(TimeDelta::nanoseconds(1).subsec_nanos(), 1);
-    assert_eq!(TimeDelta::nanoseconds(-1).subsec_nanos(), -1);
-    assert_eq!(TimeDelta::seconds(1).subsec_nanos(), 0);
-    assert_eq!(TimeDelta::nanoseconds(1_000_000_001).subsec_nanos(), 1);
-  }
-
-  #[test]
-  fn test_duration_subsec_micros() {
-    assert_eq!(TimeDelta::zero().subsec_micros(), 0);
-    assert_eq!(TimeDelta::microseconds(1).subsec_micros(), 1);
-    assert_eq!(TimeDelta::microseconds(-1).subsec_micros(), -1);
-    assert_eq!(TimeDelta::seconds(1).subsec_micros(), 0);
-    assert_eq!(TimeDelta::microseconds(1_000_001).subsec_micros(), 1);
-    assert_eq!(TimeDelta::nanoseconds(1_000_001_999).subsec_micros(), 1);
-  }
-
-  #[test]
-  fn test_duration_subsec_millis() {
-    assert_eq!(TimeDelta::zero().subsec_millis(), 0);
-    assert_eq!(TimeDelta::milliseconds(1).subsec_millis(), 1);
-    assert_eq!(TimeDelta::milliseconds(-1).subsec_millis(), -1);
-    assert_eq!(TimeDelta::seconds(1).subsec_millis(), 0);
-    assert_eq!(TimeDelta::milliseconds(1_001).subsec_millis(), 1);
-    assert_eq!(TimeDelta::microseconds(1_001_999).subsec_millis(), 1);
-  }
-
-  #[test]
-  fn test_duration_num_milliseconds() {
-    assert_eq!(TimeDelta::zero().num_milliseconds(), 0);
-    assert_eq!(TimeDelta::try_milliseconds(1).unwrap().num_milliseconds(), 1);
-    assert_eq!(TimeDelta::try_milliseconds(-1).unwrap().num_milliseconds(), -1);
-    assert_eq!(TimeDelta::microseconds(999).num_milliseconds(), 0);
-    assert_eq!(TimeDelta::microseconds(1001).num_milliseconds(), 1);
-    assert_eq!(TimeDelta::microseconds(-999).num_milliseconds(), 0);
-    assert_eq!(TimeDelta::microseconds(-1001).num_milliseconds(), -1);
-  }
-
-  #[test]
-  fn test_duration_milliseconds_max_allowed() {
-    // The maximum number of milliseconds acceptable through the constructor is
-    // equal to the number that can be stored in a TimeDelta.
-    let duration = TimeDelta::try_milliseconds(i64::MAX).unwrap();
-    assert_eq!(duration.num_milliseconds(), i64::MAX);
-    assert_eq!(
-      duration.secs as i128 * 1_000_000_000 + duration.nanos as i128,
-      i64::MAX as i128 * 1_000_000
-    );
-  }
-
-  #[test]
-  fn test_duration_milliseconds_max_overflow() {
-    // Here we ensure that trying to add one millisecond to the maximum storable
-    // value will fail.
-    assert!(
-      TimeDelta::try_milliseconds(i64::MAX)
-        .unwrap()
-        .checked_add(&TimeDelta::try_milliseconds(1).unwrap())
-        .is_none()
-    );
-  }
-
-  #[test]
-  fn test_duration_milliseconds_min_allowed() {
-    // The minimum number of milliseconds acceptable through the constructor is
-    // not equal to the number that can be stored in a TimeDelta - there is a
-    // difference of one (i64::MIN vs -i64::MAX).
-    let duration = TimeDelta::try_milliseconds(-i64::MAX).unwrap();
-    assert_eq!(duration.num_milliseconds(), -i64::MAX);
-    assert_eq!(
-      duration.secs as i128 * 1_000_000_000 + duration.nanos as i128,
-      -i64::MAX as i128 * 1_000_000
-    );
-  }
-
-  #[test]
-  fn test_duration_milliseconds_min_underflow() {
-    // Here we ensure that trying to subtract one millisecond from the minimum
-    // storable value will fail.
-    assert!(
-      TimeDelta::try_milliseconds(-i64::MAX)
-        .unwrap()
-        .checked_sub(&TimeDelta::try_milliseconds(1).unwrap())
-        .is_none()
-    );
-  }
-
-  #[test]
-  #[should_panic(expected = "TimeDelta::milliseconds out of bounds")]
-  fn test_duration_milliseconds_min_underflow_panic() {
-    // Here we ensure that trying to create a value one millisecond below the
-    // minimum storable value will fail. This test is necessary because the
-    // storable range is -i64::MAX, but the constructor type of i64 will allow
-    // i64::MIN, which is one value below.
-    let _ = TimeDelta::milliseconds(i64::MIN); // Same as -i64::MAX - 1
-  }
-
-  #[test]
-  fn test_duration_num_microseconds() {
-    assert_eq!(TimeDelta::zero().num_microseconds(), Some(0));
-    assert_eq!(TimeDelta::microseconds(1).num_microseconds(), Some(1));
-    assert_eq!(TimeDelta::microseconds(-1).num_microseconds(), Some(-1));
-    assert_eq!(TimeDelta::nanoseconds(999).num_microseconds(), Some(0));
-    assert_eq!(TimeDelta::nanoseconds(1001).num_microseconds(), Some(1));
-    assert_eq!(TimeDelta::nanoseconds(-999).num_microseconds(), Some(0));
-    assert_eq!(TimeDelta::nanoseconds(-1001).num_microseconds(), Some(-1));
-
-    // overflow checks
-    const MICROS_PER_DAY: i64 = 86_400_000_000;
-    assert_eq!(
-      TimeDelta::try_days(i64::MAX / MICROS_PER_DAY).unwrap().num_microseconds(),
-      Some(i64::MAX / MICROS_PER_DAY * MICROS_PER_DAY)
-    );
-    assert_eq!(
-      TimeDelta::try_days(-i64::MAX / MICROS_PER_DAY).unwrap().num_microseconds(),
-      Some(-i64::MAX / MICROS_PER_DAY * MICROS_PER_DAY)
-    );
-    assert_eq!(TimeDelta::try_days(i64::MAX / MICROS_PER_DAY + 1).unwrap().num_microseconds(), None);
-    assert_eq!(
-      TimeDelta::try_days(-i64::MAX / MICROS_PER_DAY - 1).unwrap().num_microseconds(),
-      None
-    );
-  }
-  #[test]
-  fn test_duration_microseconds_max_allowed() {
-    // The number of microseconds acceptable through the constructor is far
-    // fewer than the number that can actually be stored in a TimeDelta, so this
-    // is not a particular insightful test.
-    let duration = TimeDelta::microseconds(i64::MAX);
-    assert_eq!(duration.num_microseconds(), Some(i64::MAX));
-    assert_eq!(
-      duration.secs as i128 * 1_000_000_000 + duration.nanos as i128,
-      i64::MAX as i128 * 1_000
-    );
-    // Here we create a TimeDelta with the maximum possible number of
-    // microseconds by creating a TimeDelta with the maximum number of
-    // milliseconds and then checking that the number of microseconds matches
-    // the storage limit.
-    let duration = TimeDelta::try_milliseconds(i64::MAX).unwrap();
-    assert!(duration.num_microseconds().is_none());
-    assert_eq!(
-      duration.secs as i128 * 1_000_000_000 + duration.nanos as i128,
-      i64::MAX as i128 * 1_000_000
-    );
-  }
-  #[test]
-  fn test_duration_microseconds_max_overflow() {
-    // This test establishes that a TimeDelta can store more microseconds than
-    // are representable through the return of duration.num_microseconds().
-    let duration = TimeDelta::microseconds(i64::MAX) + TimeDelta::microseconds(1);
-    assert!(duration.num_microseconds().is_none());
-    assert_eq!(
-      duration.secs as i128 * 1_000_000_000 + duration.nanos as i128,
-      (i64::MAX as i128 + 1) * 1_000
-    );
-    // Here we ensure that trying to add one microsecond to the maximum storable
-    // value will fail.
-    assert!(
-      TimeDelta::try_milliseconds(i64::MAX)
-        .unwrap()
-        .checked_add(&TimeDelta::microseconds(1))
-        .is_none()
-    );
-  }
-  #[test]
-  fn test_duration_microseconds_min_allowed() {
-    // The number of microseconds acceptable through the constructor is far
-    // fewer than the number that can actually be stored in a TimeDelta, so this
-    // is not a particular insightful test.
-    let duration = TimeDelta::microseconds(i64::MIN);
-    assert_eq!(duration.num_microseconds(), Some(i64::MIN));
-    assert_eq!(
-      duration.secs as i128 * 1_000_000_000 + duration.nanos as i128,
-      i64::MIN as i128 * 1_000
-    );
-    // Here we create a TimeDelta with the minimum possible number of
-    // microseconds by creating a TimeDelta with the minimum number of
-    // milliseconds and then checking that the number of microseconds matches
-    // the storage limit.
-    let duration = TimeDelta::try_milliseconds(-i64::MAX).unwrap();
-    assert!(duration.num_microseconds().is_none());
-    assert_eq!(
-      duration.secs as i128 * 1_000_000_000 + duration.nanos as i128,
-      -i64::MAX as i128 * 1_000_000
-    );
-  }
-  #[test]
-  fn test_duration_microseconds_min_underflow() {
-    // This test establishes that a TimeDelta can store more microseconds than
-    // are representable through the return of duration.num_microseconds().
-    let duration = TimeDelta::microseconds(i64::MIN) - TimeDelta::microseconds(1);
-    assert!(duration.num_microseconds().is_none());
-    assert_eq!(
-      duration.secs as i128 * 1_000_000_000 + duration.nanos as i128,
-      (i64::MIN as i128 - 1) * 1_000
-    );
-    // Here we ensure that trying to subtract one microsecond from the minimum
-    // storable value will fail.
-    assert!(
-      TimeDelta::try_milliseconds(-i64::MAX)
-        .unwrap()
-        .checked_sub(&TimeDelta::microseconds(1))
-        .is_none()
-    );
-  }
-
-  #[test]
-  fn test_duration_num_nanoseconds() {
-    assert_eq!(TimeDelta::zero().num_nanoseconds(), Some(0));
-    assert_eq!(TimeDelta::nanoseconds(1).num_nanoseconds(), Some(1));
-    assert_eq!(TimeDelta::nanoseconds(-1).num_nanoseconds(), Some(-1));
-
-    // overflow checks
-    const NANOS_PER_DAY: i64 = 86_400_000_000_000;
-    assert_eq!(
-      TimeDelta::try_days(i64::MAX / NANOS_PER_DAY).unwrap().num_nanoseconds(),
-      Some(i64::MAX / NANOS_PER_DAY * NANOS_PER_DAY)
-    );
-    assert_eq!(
-      TimeDelta::try_days(-i64::MAX / NANOS_PER_DAY).unwrap().num_nanoseconds(),
-      Some(-i64::MAX / NANOS_PER_DAY * NANOS_PER_DAY)
-    );
-    assert_eq!(TimeDelta::try_days(i64::MAX / NANOS_PER_DAY + 1).unwrap().num_nanoseconds(), None);
-    assert_eq!(TimeDelta::try_days(-i64::MAX / NANOS_PER_DAY - 1).unwrap().num_nanoseconds(), None);
-  }
-  #[test]
-  fn test_duration_nanoseconds_max_allowed() {
-    // The number of nanoseconds acceptable through the constructor is far fewer
-    // than the number that can actually be stored in a TimeDelta, so this is not
-    // a particular insightful test.
-    let duration = TimeDelta::nanoseconds(i64::MAX);
-    assert_eq!(duration.num_nanoseconds(), Some(i64::MAX));
-    assert_eq!(duration.secs as i128 * 1_000_000_000 + duration.nanos as i128, i64::MAX as i128);
-    // Here we create a TimeDelta with the maximum possible number of nanoseconds
-    // by creating a TimeDelta with the maximum number of milliseconds and then
-    // checking that the number of nanoseconds matches the storage limit.
-    let duration = TimeDelta::try_milliseconds(i64::MAX).unwrap();
-    assert!(duration.num_nanoseconds().is_none());
-    assert_eq!(
-      duration.secs as i128 * 1_000_000_000 + duration.nanos as i128,
-      i64::MAX as i128 * 1_000_000
-    );
-  }
-
-  #[test]
-  fn test_duration_nanoseconds_max_overflow() {
-    // This test establishes that a TimeDelta can store more nanoseconds than are
-    // representable through the return of duration.num_nanoseconds().
-    let duration = TimeDelta::nanoseconds(i64::MAX) + TimeDelta::nanoseconds(1);
-    assert!(duration.num_nanoseconds().is_none());
-    assert_eq!(duration.secs as i128 * 1_000_000_000 + duration.nanos as i128, i64::MAX as i128 + 1);
-    // Here we ensure that trying to add one nanosecond to the maximum storable
-    // value will fail.
-    assert!(
-      TimeDelta::try_milliseconds(i64::MAX)
-        .unwrap()
-        .checked_add(&TimeDelta::nanoseconds(1))
-        .is_none()
-    );
-  }
-
-  #[test]
-  fn test_duration_nanoseconds_min_allowed() {
-    // The number of nanoseconds acceptable through the constructor is far fewer
-    // than the number that can actually be stored in a TimeDelta, so this is not
-    // a particular insightful test.
-    let duration = TimeDelta::nanoseconds(i64::MIN);
-    assert_eq!(duration.num_nanoseconds(), Some(i64::MIN));
-    assert_eq!(duration.secs as i128 * 1_000_000_000 + duration.nanos as i128, i64::MIN as i128);
-    // Here we create a TimeDelta with the minimum possible number of nanoseconds
-    // by creating a TimeDelta with the minimum number of milliseconds and then
-    // checking that the number of nanoseconds matches the storage limit.
-    let duration = TimeDelta::try_milliseconds(-i64::MAX).unwrap();
-    assert!(duration.num_nanoseconds().is_none());
-    assert_eq!(
-      duration.secs as i128 * 1_000_000_000 + duration.nanos as i128,
-      -i64::MAX as i128 * 1_000_000
-    );
-  }
-
-  #[test]
-  fn test_duration_nanoseconds_min_underflow() {
-    // This test establishes that a TimeDelta can store more nanoseconds than are
-    // representable through the return of duration.num_nanoseconds().
-    let duration = TimeDelta::nanoseconds(i64::MIN) - TimeDelta::nanoseconds(1);
-    assert!(duration.num_nanoseconds().is_none());
-    assert_eq!(duration.secs as i128 * 1_000_000_000 + duration.nanos as i128, i64::MIN as i128 - 1);
-    // Here we ensure that trying to subtract one nanosecond from the minimum
-    // storable value will fail.
-    assert!(
-      TimeDelta::try_milliseconds(-i64::MAX)
-        .unwrap()
-        .checked_sub(&TimeDelta::nanoseconds(1))
-        .is_none()
-    );
-  }
-
-  #[test]
-  fn test_max() {
-    assert_eq!(MAX.secs as i128 * 1_000_000_000 + MAX.nanos as i128, i64::MAX as i128 * 1_000_000);
-    assert_eq!(MAX, TimeDelta::try_milliseconds(i64::MAX).unwrap());
-    assert_eq!(MAX.num_milliseconds(), i64::MAX);
-    assert_eq!(MAX.num_microseconds(), None);
-    assert_eq!(MAX.num_nanoseconds(), None);
-  }
-
-  #[test]
-  fn test_min() {
-    assert_eq!(MIN.secs as i128 * 1_000_000_000 + MIN.nanos as i128, -i64::MAX as i128 * 1_000_000);
-    assert_eq!(MIN, TimeDelta::try_milliseconds(-i64::MAX).unwrap());
-    assert_eq!(MIN.num_milliseconds(), -i64::MAX);
-    assert_eq!(MIN.num_microseconds(), None);
-    assert_eq!(MIN.num_nanoseconds(), None);
-  }
-
-  #[test]
-  fn test_duration_ord() {
-    let milliseconds = |ms| TimeDelta::try_milliseconds(ms).unwrap();
-
-    assert!(milliseconds(1) < milliseconds(2));
-    assert!(milliseconds(2) > milliseconds(1));
-    assert!(milliseconds(-1) > milliseconds(-2));
-    assert!(milliseconds(-2) < milliseconds(-1));
-    assert!(milliseconds(-1) < milliseconds(1));
-    assert!(milliseconds(1) > milliseconds(-1));
-    assert!(milliseconds(0) < milliseconds(1));
-    assert!(milliseconds(0) > milliseconds(-1));
-    assert!(milliseconds(1_001) < milliseconds(1_002));
-    assert!(milliseconds(-1_001) > milliseconds(-1_002));
-    assert!(TimeDelta::nanoseconds(1_234_567_890) < TimeDelta::nanoseconds(1_234_567_891));
-    assert!(TimeDelta::nanoseconds(-1_234_567_890) > TimeDelta::nanoseconds(-1_234_567_891));
-    assert!(milliseconds(i64::MAX) > milliseconds(i64::MAX - 1));
-    assert!(milliseconds(-i64::MAX) < milliseconds(-i64::MAX + 1));
-  }
-
-  #[test]
-  fn test_duration_checked_ops() {
-    let milliseconds = |ms| TimeDelta::try_milliseconds(ms).unwrap();
-    let seconds = |s| TimeDelta::try_seconds(s).unwrap();
-
-    assert_eq!(milliseconds(i64::MAX).checked_add(&milliseconds(0)), Some(milliseconds(i64::MAX)));
-    assert_eq!(
-      milliseconds(i64::MAX - 1).checked_add(&TimeDelta::microseconds(999)),
-      Some(milliseconds(i64::MAX - 2) + TimeDelta::microseconds(1999))
-    );
-    assert!(milliseconds(i64::MAX).checked_add(&TimeDelta::microseconds(1000)).is_none());
-    assert!(milliseconds(i64::MAX).checked_add(&TimeDelta::nanoseconds(1)).is_none());
-
-    assert_eq!(milliseconds(-i64::MAX).checked_sub(&milliseconds(0)), Some(milliseconds(-i64::MAX)));
-    assert_eq!(
-      milliseconds(-i64::MAX + 1).checked_sub(&TimeDelta::microseconds(999)),
-      Some(milliseconds(-i64::MAX + 2) - TimeDelta::microseconds(1999))
-    );
-    assert!(milliseconds(-i64::MAX).checked_sub(&milliseconds(1)).is_none());
-    assert!(milliseconds(-i64::MAX).checked_sub(&TimeDelta::nanoseconds(1)).is_none());
-
-    assert!(seconds(i64::MAX / 1000).checked_mul(2000).is_none());
-    assert!(seconds(i64::MIN / 1000).checked_mul(2000).is_none());
-    assert!(seconds(1).checked_div(0).is_none());
-  }
-
-  #[test]
-  fn test_duration_abs() {
-    let milliseconds = |ms| TimeDelta::try_milliseconds(ms).unwrap();
-
-    assert_eq!(milliseconds(1300).abs(), milliseconds(1300));
-    assert_eq!(milliseconds(1000).abs(), milliseconds(1000));
-    assert_eq!(milliseconds(300).abs(), milliseconds(300));
-    assert_eq!(milliseconds(0).abs(), milliseconds(0));
-    assert_eq!(milliseconds(-300).abs(), milliseconds(300));
-    assert_eq!(milliseconds(-700).abs(), milliseconds(700));
-    assert_eq!(milliseconds(-1000).abs(), milliseconds(1000));
-    assert_eq!(milliseconds(-1300).abs(), milliseconds(1300));
-    assert_eq!(milliseconds(-1700).abs(), milliseconds(1700));
-    assert_eq!(milliseconds(-i64::MAX).abs(), milliseconds(i64::MAX));
-  }
-
-  #[test]
-  #[allow(clippy::erasing_op)]
-  fn test_duration_mul() {
-    assert_eq!(TimeDelta::zero() * i32::MAX, TimeDelta::zero());
-    assert_eq!(TimeDelta::zero() * i32::MIN, TimeDelta::zero());
-    assert_eq!(TimeDelta::nanoseconds(1) * 0, TimeDelta::zero());
-    assert_eq!(TimeDelta::nanoseconds(1) * 1, TimeDelta::nanoseconds(1));
-    assert_eq!(TimeDelta::nanoseconds(1) * 1_000_000_000, TimeDelta::try_seconds(1).unwrap());
-    assert_eq!(TimeDelta::nanoseconds(1) * -1_000_000_000, -TimeDelta::try_seconds(1).unwrap());
-    assert_eq!(-TimeDelta::nanoseconds(1) * 1_000_000_000, -TimeDelta::try_seconds(1).unwrap());
-    assert_eq!(
-      TimeDelta::nanoseconds(30) * 333_333_333,
-      TimeDelta::try_seconds(10).unwrap() - TimeDelta::nanoseconds(10)
-    );
-    assert_eq!(
-      (TimeDelta::nanoseconds(1) + TimeDelta::try_seconds(1).unwrap() + TimeDelta::try_days(1).unwrap()) * 3,
-      TimeDelta::nanoseconds(3) + TimeDelta::try_seconds(3).unwrap() + TimeDelta::try_days(3).unwrap()
-    );
-    assert_eq!(TimeDelta::try_milliseconds(1500).unwrap() * -2, TimeDelta::try_seconds(-3).unwrap());
-    assert_eq!(TimeDelta::try_milliseconds(-1500).unwrap() * 2, TimeDelta::try_seconds(-3).unwrap());
-  }
-
-  #[test]
-  fn test_duration_div() {
-    assert_eq!(TimeDelta::zero() / i32::MAX, TimeDelta::zero());
-    assert_eq!(TimeDelta::zero() / i32::MIN, TimeDelta::zero());
-    assert_eq!(TimeDelta::nanoseconds(123_456_789) / 1, TimeDelta::nanoseconds(123_456_789));
-    assert_eq!(TimeDelta::nanoseconds(123_456_789) / -1, -TimeDelta::nanoseconds(123_456_789));
-    assert_eq!(-TimeDelta::nanoseconds(123_456_789) / -1, TimeDelta::nanoseconds(123_456_789));
-    assert_eq!(-TimeDelta::nanoseconds(123_456_789) / 1, -TimeDelta::nanoseconds(123_456_789));
-    assert_eq!(TimeDelta::try_seconds(1).unwrap() / 3, TimeDelta::nanoseconds(333_333_333));
-    assert_eq!(TimeDelta::try_seconds(4).unwrap() / 3, TimeDelta::nanoseconds(1_333_333_333));
-    assert_eq!(TimeDelta::try_seconds(-1).unwrap() / 2, TimeDelta::try_milliseconds(-500).unwrap());
-    assert_eq!(TimeDelta::try_seconds(1).unwrap() / -2, TimeDelta::try_milliseconds(-500).unwrap());
-    assert_eq!(TimeDelta::try_seconds(-1).unwrap() / -2, TimeDelta::try_milliseconds(500).unwrap());
-    assert_eq!(TimeDelta::try_seconds(-4).unwrap() / 3, TimeDelta::nanoseconds(-1_333_333_333));
-    assert_eq!(TimeDelta::try_seconds(-4).unwrap() / -3, TimeDelta::nanoseconds(1_333_333_333));
-  }
-
-  #[test]
-  fn test_duration_sum() {
-    let duration_list_1 = [TimeDelta::zero(), TimeDelta::try_seconds(1).unwrap()];
-    let sum_1: TimeDelta = duration_list_1.iter().sum();
-    assert_eq!(sum_1, TimeDelta::try_seconds(1).unwrap());
-
-    let duration_list_2 = [
-      TimeDelta::zero(),
-      TimeDelta::try_seconds(1).unwrap(),
-      TimeDelta::try_seconds(6).unwrap(),
-      TimeDelta::try_seconds(10).unwrap(),
+  fn constructors_and_integer_projections_cover_both_limits() -> Result<(), PredicateFailure<Constructions>> {
+    let units: [Constructor; 8] = [
+      ("weeks", 604_800_000_000_000, TimeDelta::try_weeks),
+      ("days", 86_400_000_000_000, TimeDelta::try_days),
+      ("hours", 3_600_000_000_000, TimeDelta::try_hours),
+      ("minutes", 60_000_000_000, TimeDelta::try_minutes),
+      ("seconds", 1_000_000_000, TimeDelta::try_seconds),
+      ("milliseconds", 1_000_000, TimeDelta::try_milliseconds),
+      ("microseconds", 1_000, |ticks| Some(TimeDelta::microseconds(ticks))),
+      ("nanoseconds", 1, |ticks| Some(TimeDelta::nanoseconds(ticks))),
     ];
-    let sum_2: TimeDelta = duration_list_2.iter().sum();
-    assert_eq!(sum_2, TimeDelta::try_seconds(17).unwrap());
+    let mut samples = Vec::new();
+    let limit = i128::from(i64::MAX).saturating_mul(1_000_000);
+    for (name, scale, construct) in units {
+      let edge = limit
+        .checked_div(scale)
+        .and_then(|count| i64::try_from(count).ok())
+        .unwrap_or(i64::MAX);
+      let day_micros = i64::MAX.wrapping_div(86_400_000_000);
+      let day_nanos = i64::MAX.wrapping_div(86_400_000_000_000);
+      for ticks in [
+        0,
+        1,
+        -1,
+        999,
+        -999,
+        1001,
+        -1001,
+        86_399,
+        -86_399,
+        86_401,
+        -86_401,
+        1_000_001,
+        1_001_999,
+        1_000_000_001,
+        1_000_001_999,
+        i64::from(i32::MAX),
+        i64::from(i32::MIN),
+        i64::MIN,
+        i64::MAX,
+        edge,
+        edge.saturating_neg(),
+        edge.saturating_sub(1),
+        edge.saturating_add(1),
+        edge.saturating_neg().saturating_sub(1),
+        day_micros,
+        day_micros.saturating_add(1),
+        day_micros.saturating_neg(),
+        day_micros.saturating_neg().saturating_sub(1),
+        day_nanos,
+        day_nanos.saturating_add(1),
+        day_nanos.saturating_neg(),
+        day_nanos.saturating_neg().saturating_sub(1),
+      ] {
+        let expected = representable(i128::from(ticks).saturating_mul(scale));
+        samples.push((name, ticks, construct(ticks).map(Counts::of), expected));
+      }
+    }
+    ensure_that(samples, "every unit honors the signed range and truncates toward zero", |cases| {
+      cases
+        .iter()
+        .all(|&(_, _, ref actual, expected)| match (actual.as_ref(), expected) {
+          (Some(measured), Some(total)) => measured.matches(total),
+          (None, None) => true,
+          _ => false,
+        })
+    })
+    .map(drop)
+  }
 
-    let duration_arr = [
-      TimeDelta::zero(),
-      TimeDelta::try_seconds(1).unwrap(),
-      TimeDelta::try_seconds(6).unwrap(),
-      TimeDelta::try_seconds(10).unwrap(),
-    ];
-    let sum_3: TimeDelta = duration_arr.into_iter().sum();
-    assert_eq!(sum_3, TimeDelta::try_seconds(17).unwrap());
+  /// Span outcomes for named and operator forms, along with an independent wide result.
+  type Math<Input> = Vec<(Input, Option<TimeDelta>, Option<TimeDelta>, Option<i128>)>;
+
+  /// Compare both checked entrypoints while retaining inputs and results in a failure.
+  fn check_math<Input>(cases: Math<Input>) -> Result<Math<Input>, PredicateFailure<Math<Input>>> {
+    ensure_that(cases, "checked methods and operators preserve the nanosecond result", |readings| {
+      readings
+        .iter()
+        .all(|&(_, named, operator, expected)| named == operator && named.map(raw_nanos) == expected)
+    })
+  }
+
+  /// Durations covering signed nanosecond and microsecond limits and signed millisecond storage
+  /// bounds.
+  fn operands() -> Vec<TimeDelta> {
+    let mut spans = vec![TimeDelta::MIN, TimeDelta::MAX, TimeDelta::default(), TimeDelta::zero()];
+    spans.extend(
+      [
+        i64::MIN,
+        i64::MAX,
+        -1,
+        1,
+        30,
+        70_000_000_000,
+        1_000_000_002,
+        -1_000_000_002,
+        123_456_789,
+        -123_456_789,
+        1_500_000_000,
+        -1_500_000_000,
+        4_000_000_000,
+        -4_000_000_000,
+        1_234_567_890,
+        86_399_000_000_000,
+        86_400_000_000_000,
+        172_800_000_000_000,
+        86_401_000_000_001,
+        864_000_000_000_000,
+        1_000_000_000_000_000,
+      ]
+      .map(TimeDelta::nanoseconds),
+    );
+    spans.extend([i64::MIN, i64::MAX, -1, 1, 999, 1_999, -999, -1_999].map(TimeDelta::microseconds));
+    spans
   }
 
   #[test]
-  fn test_duration_fmt() {
-    assert_eq!(TimeDelta::zero().to_string(), "P0D");
-    assert_eq!(TimeDelta::try_days(42).unwrap().to_string(), "PT3628800S");
-    assert_eq!(TimeDelta::try_days(-42).unwrap().to_string(), "-PT3628800S");
-    assert_eq!(TimeDelta::try_seconds(42).unwrap().to_string(), "PT42S");
-    assert_eq!(TimeDelta::try_milliseconds(42).unwrap().to_string(), "PT0.042S");
-    assert_eq!(TimeDelta::microseconds(42).to_string(), "PT0.000042S");
-    assert_eq!(TimeDelta::nanoseconds(42).to_string(), "PT0.000000042S");
-    assert_eq!(
-      (TimeDelta::try_days(7).unwrap() + TimeDelta::try_milliseconds(6543).unwrap()).to_string(),
-      "PT604806.543S"
-    );
-    assert_eq!(TimeDelta::try_seconds(-86_401).unwrap().to_string(), "-PT86401S");
-    assert_eq!(TimeDelta::nanoseconds(-1).to_string(), "-PT0.000000001S");
+  fn addition_and_subtraction_report_overflow() -> crate::PredicateTest<Math<(TimeDelta, TimeDelta)>> {
+    let spans = operands();
+    let mut cases = Vec::new();
+    for &left in &spans {
+      for &right in &spans {
+        let lhs = raw_nanos(left);
+        let rhs = raw_nanos(right);
+        cases.push((
+          (left, right),
+          left.checked_add(right),
+          left + right,
+          representable(lhs.saturating_add(rhs)),
+        ));
+        cases.push((
+          (left, right),
+          left.checked_sub(right),
+          left - right,
+          representable(lhs.saturating_sub(rhs)),
+        ));
+      }
+    }
+    check_math(cases).map(drop).map_err(Box::new)
+  }
 
-    // the format specifier should have no effect on `TimeDelta`
-    assert_eq!(
-      format!(
-        "{:30}",
-        TimeDelta::try_days(1).unwrap() + TimeDelta::try_milliseconds(2345).unwrap()
+  #[test]
+  fn multiplication_and_division_preserve_signed_precision() -> crate::PredicateTest<Math<(TimeDelta, i32)>> {
+    let mut cases = Vec::new();
+    for span in operands() {
+      for factor in [
+        i32::MIN,
+        -1_000_000_000,
+        -3,
+        -2,
+        -1,
+        0,
+        1,
+        2,
+        3,
+        2000,
+        333_333_333,
+        1_000_000_000,
+        i32::MAX,
+      ] {
+        let total = raw_nanos(span);
+        cases.push((
+          (span, factor),
+          span.checked_mul(factor),
+          span * factor,
+          total.checked_mul(i128::from(factor)).and_then(representable),
+        ));
+        cases.push((
+          (span, factor),
+          span.checked_div(factor),
+          span / factor,
+          total.checked_div(i128::from(factor)).and_then(representable),
+        ));
+      }
+    }
+    check_math(cases).map(drop).map_err(Box::new)
+  }
+
+  /// A duration's fine counts and the mathematical count at the representability boundary.
+  type FineCount = (Option<Counts>, i128);
+
+  #[test]
+  fn fine_getters_reject_the_adjacent_unrepresentable_count() -> crate::PredicateTest<Vec<FineCount>> {
+    let mut cases = Vec::new();
+    for unit in [1_i128, 1_000] {
+      let (min, max, step) = if unit == 1 {
+        (
+          TimeDelta::nanoseconds(i64::MIN),
+          TimeDelta::nanoseconds(i64::MAX),
+          TimeDelta::nanoseconds(1),
+        )
+      } else {
+        (
+          TimeDelta::microseconds(i64::MIN),
+          TimeDelta::microseconds(i64::MAX),
+          TimeDelta::microseconds(1),
+        )
+      };
+      cases.push((
+        (min - step).map(Counts::of),
+        i128::from(i64::MIN).saturating_sub(1).saturating_mul(unit),
+      ));
+      cases.push((
+        (max + step).map(Counts::of),
+        i128::from(i64::MAX).saturating_add(1).saturating_mul(unit),
+      ));
+    }
+    ensure_that(cases, "duration storage remains valid beyond the count getter's limits", |rows| {
+      rows
+        .iter()
+        .all(|&(ref measured, expected)| measured.as_ref().is_some_and(|counts| counts.matches(expected)))
+    })
+    .map(drop)
+    .map_err(Box::new)
+  }
+
+  /// Original spans and both forms of their iterator sum.
+  type Sums = Vec<(Vec<TimeDelta>, Option<TimeDelta>, Option<TimeDelta>, Option<TimeDelta>)>;
+
+  #[test]
+  fn owned_and_borrowed_sums_report_the_first_overflow() -> Result<(), PredicateFailure<Sums>> {
+    let unit = TimeDelta::nanoseconds(1);
+    let cases = [
+      (vec![], Some(TimeDelta::zero())),
+      (vec![TimeDelta::zero(), unit], Some(unit)),
+      (
+        vec![TimeDelta::zero(), unit, TimeDelta::nanoseconds(6), TimeDelta::nanoseconds(10)],
+        Some(TimeDelta::nanoseconds(17)),
       ),
-      "PT86402.345S"
-    );
+      (vec![TimeDelta::MAX, unit, -unit], None),
+      (vec![TimeDelta::MIN, -unit, unit], None),
+    ]
+    .map(|(spans, expected)| {
+      let borrowed = spans.iter().sum();
+      let owned = spans.iter().copied().sum();
+      (spans, borrowed, owned, expected)
+    });
+    ensure_that(Vec::from(cases), "checked iterator sums", |rows: &Sums| {
+      rows
+        .iter()
+        .all(|&(_, borrowed, owned, expected)| borrowed == expected && owned == expected)
+    })
+    .map(drop)
   }
 
   #[test]
-  fn test_to_std() {
-    assert_eq!(TimeDelta::try_seconds(1).unwrap().to_std(), Ok(Duration::new(1, 0)));
-    assert_eq!(TimeDelta::try_seconds(86_401).unwrap().to_std(), Ok(Duration::new(86_401, 0)));
-    assert_eq!(
-      TimeDelta::try_milliseconds(123).unwrap().to_std(),
-      Ok(Duration::new(0, 123_000_000))
+  fn sign_and_order_follow_the_signed_nanosecond_total() -> Result<(), PredicateFailure<Vec<TimeDelta>>> {
+    let mut spans = operands();
+    spans.extend(
+      [
+        -1700_i64, -1300, -1000, -700, -300, 0, 300, 1000, 1300, 1001, 1002, -1001, -1002,
+      ]
+      .map(|millis| TimeDelta::microseconds(millis.saturating_mul(1_000))),
     );
-    assert_eq!(
-      TimeDelta::try_milliseconds(123_765).unwrap().to_std(),
-      Ok(Duration::new(123, 765_000_000))
-    );
-    assert_eq!(TimeDelta::nanoseconds(777).to_std(), Ok(Duration::new(0, 777)));
-    assert_eq!(MAX.to_std(), Ok(Duration::new(9_223_372_036_854_775, 807_000_000)));
-    assert_eq!(TimeDelta::try_seconds(-1).unwrap().to_std(), Err(OutOfRangeError(())));
-    assert_eq!(TimeDelta::try_milliseconds(-1).unwrap().to_std(), Err(OutOfRangeError(())));
+    ensure_that(spans, "signed duration order, negation and absolute magnitude", |all| {
+      all.iter().all(|&span| {
+        let total = raw_nanos(span);
+        raw_nanos(span.abs()) == total.abs()
+          && raw_nanos(-span) == total.saturating_neg()
+          && span.is_zero() == (total == 0)
+          && all.iter().all(|other| span.cmp(other) == total.cmp(&raw_nanos(*other)))
+      })
+    })
+    .map(drop)
   }
 
   #[test]
-  fn test_from_std() {
-    assert_eq!(Ok(TimeDelta::try_seconds(1).unwrap()), TimeDelta::from_std(Duration::new(1, 0)));
-    assert_eq!(
-      Ok(TimeDelta::try_seconds(86_401).unwrap()),
-      TimeDelta::from_std(Duration::new(86_401, 0))
-    );
-    assert_eq!(
-      Ok(TimeDelta::try_milliseconds(123).unwrap()),
-      TimeDelta::from_std(Duration::new(0, 123_000_000))
-    );
-    assert_eq!(
-      Ok(TimeDelta::try_milliseconds(123_765).unwrap()),
-      TimeDelta::from_std(Duration::new(123, 765_000_000))
-    );
-    assert_eq!(Ok(TimeDelta::nanoseconds(777)), TimeDelta::from_std(Duration::new(0, 777)));
-    assert_eq!(Ok(MAX), TimeDelta::from_std(Duration::new(9_223_372_036_854_775, 807_000_000)));
-    assert_eq!(
-      TimeDelta::from_std(Duration::new(9_223_372_036_854_776, 0)),
-      Err(OutOfRangeError(()))
-    );
-    assert_eq!(
-      TimeDelta::from_std(Duration::new(9_223_372_036_854_775, 807_000_001)),
-      Err(OutOfRangeError(()))
-    );
+  fn fractional_seconds_use_the_sign_of_the_entire_span() -> Result<(), PredicateFailure<Vec<TimeDelta>>> {
+    let spans =
+      [1_000_i64, -1_000, 100_000, -100_000, 500, -500, 1_500, -1_500].map(|millis| TimeDelta::microseconds(millis.saturating_mul(1000)));
+    ensure_that(Vec::from(spans), "exact binary fractions in floating seconds", |readings| {
+      readings
+        .iter()
+        .zip([1.0_f32, -1.0, 100.0, -100.0, 0.5, -0.5, 1.5, -1.5])
+        .all(|(&span, expected)| {
+          span.as_seconds_f32().to_bits() == expected.to_bits() && span.as_seconds_f64().to_bits() == f64::from(expected).to_bits()
+        })
+    })
+    .map(drop)
+  }
+
+  /// Native standard-library conversions observed in both directions.
+  type Standard = Vec<(
+    Duration,
+    Result<TimeDelta, OutOfRangeError>,
+    Option<Result<Duration, OutOfRangeError>>,
+    Option<i128>,
+  )>;
+
+  #[test]
+  fn standard_duration_conversions_keep_nanoseconds_and_enforce_range() -> Result<(), PredicateFailure<Standard>> {
+    let cases = [
+      Duration::ZERO,
+      Duration::from_secs(1),
+      Duration::from_secs(86_401),
+      Duration::from_millis(123),
+      Duration::from_millis(123_765),
+      Duration::from_nanos(777),
+      Duration::new(9_223_372_036_854_775, 807_000_000),
+      Duration::new(9_223_372_036_854_776, 0),
+      Duration::new(9_223_372_036_854_775, 807_000_001),
+      Duration::MAX,
+    ]
+    .map(|source| {
+      let expected = i128::try_from(source.as_nanos()).ok().and_then(representable);
+      let decoded = TimeDelta::from_std(source);
+      let roundtrip = decoded.as_ref().ok().copied().map(TimeDelta::to_std);
+      (source, decoded, roundtrip, expected)
+    });
+    ensure_that(Vec::from(cases), "standard duration conversions", |rows: &Standard| {
+      rows
+        .iter()
+        .all(|&(source, decoded, roundtrip, expected)| decoded.ok().map(raw_nanos) == expected && roundtrip == expected.map(|_| Ok(source)))
+    })
+    .map(drop)
   }
 
   #[test]
-  fn test_duration_const() {
-    const ONE_WEEK: TimeDelta = expect(TimeDelta::try_weeks(1), "");
-    const ONE_DAY: TimeDelta = expect(TimeDelta::try_days(1), "");
-    const ONE_HOUR: TimeDelta = expect(TimeDelta::try_hours(1), "");
-    const ONE_MINUTE: TimeDelta = expect(TimeDelta::try_minutes(1), "");
-    const ONE_SECOND: TimeDelta = expect(TimeDelta::try_seconds(1), "");
-    const ONE_MILLI: TimeDelta = expect(TimeDelta::try_milliseconds(1), "");
-    const ONE_MICRO: TimeDelta = TimeDelta::microseconds(1);
-    const ONE_NANO: TimeDelta = TimeDelta::nanoseconds(1);
-    let combo: TimeDelta = ONE_WEEK + ONE_DAY + ONE_HOUR + ONE_MINUTE + ONE_SECOND + ONE_MILLI + ONE_MICRO + ONE_NANO;
+  fn negative_standard_durations_are_rejected() -> crate::ComparisonTest<[Result<Duration, OutOfRangeError>; 2]> {
+    let rejected = Err(OutOfRangeError(()));
+    ensure_eq(
+      [
+        TimeDelta::microseconds(-1_000_000).to_std(),
+        TimeDelta::microseconds(-1000).to_std(),
+      ],
+      [rejected, rejected],
+      "standard durations are unsigned",
+    )
+    .map(drop)
+    .map_err(Box::new)
+  }
 
-    assert!(ONE_WEEK != TimeDelta::zero());
-    assert!(ONE_DAY != TimeDelta::zero());
-    assert!(ONE_HOUR != TimeDelta::zero());
-    assert!(ONE_MINUTE != TimeDelta::zero());
-    assert!(ONE_SECOND != TimeDelta::zero());
-    assert!(ONE_MILLI != TimeDelta::zero());
-    assert!(ONE_MICRO != TimeDelta::zero());
-    assert!(ONE_NANO != TimeDelta::zero());
-    assert_eq!(
-      combo,
-      TimeDelta::try_seconds(86400 * 7 + 86400 + 3600 + 60 + 1).unwrap() + TimeDelta::nanoseconds(1 + 1_000 + 1_000_000)
-    );
+  /// Duration, observed display output, and the expected ISO duration spelling.
+  type DurationDisplay = (Option<TimeDelta>, Option<String>, &'static str);
+
+  #[test]
+  fn display_formats_sign_and_trims_fractional_zeros() -> crate::PredicateTest<Vec<DurationDisplay>> {
+    let samples = [
+      (Some(TimeDelta::zero()), "P0D"),
+      (TimeDelta::try_days(42), "PT3628800S"),
+      (TimeDelta::try_days(-42), "-PT3628800S"),
+      (TimeDelta::try_seconds(42), "PT42S"),
+      (TimeDelta::try_milliseconds(42), "PT0.042S"),
+      (Some(TimeDelta::microseconds(42)), "PT0.000042S"),
+      (Some(TimeDelta::nanoseconds(42)), "PT0.000000042S"),
+      (TimeDelta::new(604_806, 543_000_000), "PT604806.543S"),
+      (TimeDelta::try_seconds(-86_401), "-PT86401S"),
+      (Some(TimeDelta::nanoseconds(-1)), "-PT0.000000001S"),
+    ];
+    let mut readings: Vec<_> = samples
+      .map(|(span, expected)| (span, span.map(|duration| duration.to_string()), expected))
+      .into();
+    let padded = TimeDelta::new(86_402, 345_000_000);
+    readings.push((padded, padded.map(|duration| format!("{duration:30}")), "PT86402.345S"));
+    ensure_that(readings, "ISO duration display", |rows| {
+      rows
+        .iter()
+        .all(|&(_, ref actual, expected)| actual.as_deref() == Some(expected))
+    })
+    .map(drop)
+    .map_err(Box::new)
+  }
+
+  #[test]
+  fn const_constructors_combine_exactly() -> crate::PredicateTest<[Option<TimeDelta>; 8]> {
+    const UNITS: [Option<TimeDelta>; 8] = [
+      TimeDelta::try_weeks(1),
+      TimeDelta::try_days(1),
+      TimeDelta::try_hours(1),
+      TimeDelta::try_minutes(1),
+      TimeDelta::try_seconds(1),
+      TimeDelta::try_milliseconds(1),
+      Some(TimeDelta::microseconds(1)),
+      Some(TimeDelta::nanoseconds(1)),
+    ];
+    ensure_that(UNITS, "all eight const constructors contribute to the sum", |parts| {
+      parts.iter().all(|part| part.is_some_and(|duration| !duration.is_zero()))
+        && parts.iter().copied().try_fold(TimeDelta::zero(), |total, part| total + part?) == TimeDelta::new(694_861, 1_001_001)
+    })
+    .map(drop)
+    .map_err(Box::new)
   }
 
   #[test]
   #[cfg(feature = "rkyv-validation")]
-  fn test_rkyv_validation() {
-    let duration = TimeDelta::try_seconds(1).unwrap();
-    assert_eq!(crate::rkyv_test::roundtrip(&duration).unwrap(), duration);
+  fn test_rkyv_validation() -> Result<(), ArchiveFailure<TimeDelta, 1>> {
+    check_archives([TimeDelta::nanoseconds(1_000_000_000)], PartialEq::eq).map(drop)
   }
 }

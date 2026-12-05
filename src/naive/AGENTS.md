@@ -2,15 +2,15 @@
 
 # src/naive — timezone-naive date and time types
 
-Owns the timezone-agnostic building blocks the rest of the crate is composed from: `NaiveDate`, `NaiveTime`, `NaiveDateTime`, `IsoWeek`, and the supporting `NaiveWeek` / `Days` newtypes. `mod.rs` re-exports them and declares the `serde` submodule; the type impls live in `date/`, `time/`, `datetime/`, `isoweek.rs`, and the bit-packing machinery in `internals.rs`.
+`src/naive.rs` exports `NaiveDate`, `NaiveTime`, `NaiveDateTime`, `IsoWeek`, `NaiveWeek`, and `Days`. The date, time, datetime, and ISO week implementations live in `date.rs`, `time.rs`, `datetime.rs`, and `isoweek.rs` under `src/naive/`. `internals.rs` owns the packed calendar fields.
 
 ## The packed representations (the load-bearing detail)
 
 Every naive type is a tightly bit-packed integer, and `internals.rs` owns the shared machinery. Understand this before touching anything in `date/` or `isoweek.rs`:
 
-- `NaiveDate` is a single `NonZeroI32` named `yof`, laid out as `(year << 13) | (ordinal << 4) | flags` — year, day-of-year (1..=366), then a 4-bit `YearFlags`. So a `NaiveDate` is 4 bytes and, thanks to the `NonZero` niche, `Option<NaiveDate>` is also 4 bytes. The masks and bounds are the consts near the bottom of `date/mod.rs`: `ORDINAL_MASK`, `LEAP_YEAR_MASK` (`0b1000`), `OL_MASK`, `MAX_OL` (`366 << 4`), `WEEKDAY_FLAGS_MASK` (`0b111`), `YEAR_FLAGS_MASK`, and `MIN_YEAR`/`MAX_YEAR` (one inside the capacity of `i32 >> 13`).
-- `YearFlags(u8)` (in `internals.rs`) is `LWWW`: bit 3 is the leap-year flag (`1` = common year, chosen so ordinal validation is a single comparison), bits 0–2 hold the weekday of the last day of the *preceding* year (for fast weekday math). The `A`..`G` / `AG`..`GF` dominical-letter consts and the 400-entry `YEAR_TO_FLAGS` table encode all 14 year classes.
-- `Mdf(u32)` (month-day-flags, `(month << 9) | (day << 4) | flags`) is the intermediate for calendar-date construction, and it **validates late**: an impossible date like Feb 30 can be represented, and validity is only decided at the `MDL_TO_OL` / `OL_TO_MDL` lookup-table conversion to/from the ordinal form (~1.5 KB of tables). Preserve that "represent first, validate at the table" contract — it is what makes construction fast.
+- `NaiveDate` is a single `NonZeroI32` named `yof`, laid out as `(year << 13) | (ordinal << 4) | flags` — year, day-of-year (1..=366), then a 4-bit `YearFlags`. So a `NaiveDate` is 4 bytes and, thanks to the `NonZero` niche, `Option<NaiveDate>` is also 4 bytes. The masks and bounds are the consts near the bottom of `date.rs`: `ORDINAL_MASK`, `LEAP_YEAR_MASK` (`0b1000`), `OL_MASK`, `MAX_OL` (`366 << 4`), `WEEKDAY_FLAGS_MASK` (`0b111`), `YEAR_FLAGS_MASK`, and `MIN_YEAR`/`MAX_YEAR` (one inside the capacity of `i32 >> 13`).
+- `YearFlags(u8)` in `internals.rs` stores the common-year bit in bit 3 and the preceding December 31 weekday in the low three bits. `YEAR_TO_FLAGS` is built at compile time from the Gregorian leap-year rule and the weekday of January 1 in year zero. Runtime lookup uses the year modulo 400. The 14 possible classes determine February's length and the number of ISO weeks.
+- `Mdf(u32)` retains the month, day, and year flags until `MDL_TO_OL` validates their ordinal. This lets the setter paths represent combinations such as February 30 before final validation. The inverse conversion starts with a valid ordinal, reads `OL_TO_MDL` through November, and computes a December day from the length of its year.
 - `IsoWeek` (`isoweek.rs`) packs `(year << 10) | (week << 4) | flags` into an `i32` and deliberately allows a wider year range than `NaiveDate`, because the ISO-week year of the first/last representable days differs from the calendar year.
 
 ## Range, sentinels, and the out-of-range buffer
@@ -23,10 +23,10 @@ Every naive type is a tightly bit-packed integer, and `internals.rs` owns the sh
 
 ## `NaiveDateTime` and the rest of the module
 
-`NaiveDateTime { date, time }` composes the two and delegates `Datelike`/`Timelike` through to them; its `checked_add/sub_offset` are the leap-second-preserving offset shifts, and its many `timestamp*` methods are deprecated in favour of `.and_utc()` on the resulting `DateTime<Utc>`. `mod.rs` also defines `NaiveWeek` (a `NaiveDate` plus a start `Weekday`, with `first_day`/`last_day`/`checked_*`/`days()` range) and the `Days(u64)` newtype.
+`NaiveDateTime { date, time }` delegates `Datelike` and `Timelike` to its components. Its checked offset shifts preserve leap seconds. Use `.and_utc()` for Unix timestamp conversions. A `NaiveWeek` has a date within the week and a chosen starting weekday. Its checked accessors return each representable endpoint independently. Equality and hashing use the mathematical first day even when it precedes `NaiveDate::MIN`. `Days` counts whole calendar days.
 
 serde: `naive::serde` re-exports `ts_seconds`/`ts_milliseconds`/`ts_microseconds`/`ts_nanoseconds` (and `_option` variants) for `NaiveDateTime`. These are **distinct** from the identically named adapters under `crate::serde`, which target `DateTime<Utc>`; don't conflate them.
 
-## Conventions and one strict-vs-upstream tension
+## Calendar representation
 
-Tests across `date/`, `time/`, `datetime/` are upstream-style (`assert!`/`unwrap()`), and `internals.rs` / `date/tests.rs` pin the bit-packing against the 14-entry `YEAR_FLAGS` dominical-letter table — preserve that shape. One thing to flag for any strict-policy conversion: `NaiveDate::from_yof` uses `unsafe { NonZeroI32::new_unchecked(yof) }`. `unsafe` is forbidden workspace-wide in the strict family, so removing it means refactoring the constructor (e.g. a checked `NonZeroI32::new`), not adding an allowance. (The platform `../offset/local` code also contains `unsafe` for FFI and zero-copy string views.)
+The packed-calendar and date tests share 14 reference years covering every dominical class. Their expected packed bits, January 1 weekday, February length and ISO week count are independent of the generated cycle table.

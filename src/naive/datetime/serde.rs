@@ -1,59 +1,13 @@
-use core::fmt;
-
-use serde::de;
-use serde::ser;
-
 use super::NaiveDateTime;
 
-/// Serialize a `NaiveDateTime` as an ISO 8601 string
-///
-/// See [the `naive::serde` module](crate::naive::serde) for alternate serialization formats.
-impl ser::Serialize for NaiveDateTime {
-  fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-  where
-    S: ser::Serializer,
-  {
-    struct FormatWrapped<'a, D: 'a> {
-      inner: &'a D,
-    }
-
-    impl<D: fmt::Debug> fmt::Display for FormatWrapped<'_, D> {
-      fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        self.inner.fmt(f)
-      }
-    }
-
-    serializer.collect_str(&FormatWrapped {
-      inner: &self
-    })
-  }
-}
-
-struct NaiveDateTimeVisitor;
-
-impl de::Visitor<'_> for NaiveDateTimeVisitor {
-  type Value = NaiveDateTime;
-
-  fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
-    formatter.write_str("a formatted date and time string")
-  }
-
-  fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
-  where
-    E: de::Error,
-  {
-    value.parse().map_err(E::custom)
-  }
-}
-
-impl<'de> de::Deserialize<'de> for NaiveDateTime {
-  fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-  where
-    D: de::Deserializer<'de>,
-  {
-    deserializer.deserialize_str(NaiveDateTimeVisitor)
-  }
-}
+crate::serde::calendar_text_serde!(
+  /// Serialize a `NaiveDateTime` as an ISO 8601 string.
+  ///
+  /// See [the `naive::serde` module](crate::naive::serde) for alternate serialization formats.
+  NaiveDateTime,
+  "a formatted date and time string",
+  |reading| &reading.iso8601()
+);
 
 /// Used to serialize/deserialize from nanosecond-precision timestamps
 ///
@@ -69,29 +23,43 @@ impl<'de> de::Deserialize<'de> for NaiveDateTime {
 ///   time: NaiveDateTime,
 /// }
 ///
+/// # fn main() -> impl std::process::Termination {
 /// let time = NaiveDate::from_ymd_opt(2018, 5, 17)
-///   .unwrap()
-///   .and_hms_nano_opt(02, 04, 59, 918355733)
-///   .unwrap();
-/// let my_s = S {
-///   time: time.clone()
-/// };
-///
-/// let as_string = serde_json::to_string(&my_s)?;
-/// assert_eq!(as_string, r#"{"time":1526522699918355733}"#);
-/// let my_s: S = serde_json::from_str(&as_string)?;
-/// assert_eq!(my_s.time, time);
-/// # Ok::<(), serde_json::Error>(())
+///   .and_then(|date| date.and_hms_nano_opt(2, 4, 59, 918_355_733));
+/// let round_trip = time.map(|time| {
+///   serde_json::to_string(&S {
+///     time,
+///   })
+///   .map(|text| {
+///     let decoded = serde_json::from_str::<S>(&text).map(|record| record.time);
+///     (text, decoded)
+///   })
+/// });
+/// strict_test_support::ensure_that(
+///   round_trip,
+///   "naive nanosecond timestamp round trip",
+///   |reading| {
+///     reading.as_ref().is_some_and(|result| {
+///       result.as_ref().is_ok_and(|(text, decoded)| {
+///         text == r#"{"time":1526522699918355733}"#
+///           && decoded.as_ref().is_ok_and(|instant| Some(*instant) == time)
+///       })
+///     })
+///   },
+/// )
+/// .map(drop)
+/// # }
 /// ```
 pub mod ts_nanoseconds {
-  use core::fmt;
+  use core::borrow::Borrow;
 
   use serde::de;
   use serde::ser;
 
-  use crate::DateTime;
   use crate::NaiveDateTime;
-  use crate::serde::invalid_ts;
+  use crate::serde::NaiveTimestamp;
+  use crate::serde::NanoSecondsTimestampVisitor;
+  use crate::serde::TimestampUnit;
 
   /// Serialize a datetime into an integer number of nanoseconds since the epoch
   ///
@@ -117,25 +85,31 @@ pub mod ts_nanoseconds {
   ///   time: NaiveDateTime,
   /// }
   ///
-  /// let my_s = S {
-  ///   time: NaiveDate::from_ymd_opt(2018, 5, 17)
-  ///     .unwrap()
-  ///     .and_hms_nano_opt(02, 04, 59, 918355733)
-  ///     .unwrap(),
-  /// };
-  /// let as_string = serde_json::to_string(&my_s)?;
-  /// assert_eq!(as_string, r#"{"time":1526522699918355733}"#);
-  /// # Ok::<(), serde_json::Error>(())
+  /// # fn main() -> impl std::process::Termination {
+  /// let time = NaiveDate::from_ymd_opt(2018, 5, 17)
+  ///   .and_then(|date| date.and_hms_nano_opt(2, 4, 59, 918_355_733));
+  /// let encoded = time.map(|time| {
+  ///   serde_json::to_string(&S {
+  ///     time,
+  ///   })
+  /// });
+  /// strict_test_support::ensure_that(encoded, "encode the nanosecond count", |reading| {
+  ///   reading.as_ref().is_some_and(|result| {
+  ///     result.as_deref().is_ok_and(|text| text == r#"{"time":1526522699918355733}"#)
+  ///   })
+  /// })
+  /// .map(drop)
+  /// # }
   /// ```
-  pub fn serialize<S>(dt: &NaiveDateTime, serializer: S) -> Result<S::Ok, S::Error>
+  #[allow(
+    clippy::single_call_fn,
+    reason = "supports downstream Serde encoding of naive timestamps as nanoseconds"
+  )]
+  pub fn serialize<Encoder>(datetime: &impl Borrow<NaiveDateTime>, serializer: Encoder) -> Result<Encoder::Ok, Encoder::Error>
   where
-    S: ser::Serializer,
+    Encoder: ser::Serializer,
   {
-    serializer.serialize_i64(
-      dt.and_utc()
-        .timestamp_nanos_opt()
-        .ok_or(ser::Error::custom("value out of range for a timestamp with nanosecond precision"))?,
-    )
+    TimestampUnit::Nanos.serialize(datetime.borrow().and_utc(), serializer)
   }
 
   /// Deserialize a `NaiveDateTime` from a nanoseconds timestamp
@@ -154,52 +128,30 @@ pub mod ts_nanoseconds {
   ///   time: NaiveDateTime,
   /// }
   ///
-  /// let my_s: S = serde_json::from_str(r#"{ "time": 1526522699918355733 }"#)?;
-  /// let expected = DateTime::from_timestamp(1526522699, 918355733).unwrap().naive_utc();
-  /// assert_eq!(my_s, S {
-  ///   time: expected
-  /// });
-  ///
-  /// let my_s: S = serde_json::from_str(r#"{ "time": -1 }"#)?;
-  /// let expected = DateTime::from_timestamp(-1, 999_999_999).unwrap().naive_utc();
-  /// assert_eq!(my_s, S {
-  ///   time: expected
-  /// });
-  /// # Ok::<(), serde_json::Error>(())
+  /// # fn main() -> impl std::process::Termination {
+  /// let readings =
+  ///   [r#"{"time":1526522699918355733}"#, r#"{"time":-1}"#].map(serde_json::from_str::<S>);
+  /// let expected =
+  ///   [1_526_522_699_918_355_733, -1].map(|nanos| DateTime::from_timestamp_nanos(nanos).naive_utc());
+  /// strict_test_support::ensure_that(
+  ///   readings,
+  ///   "read signed nanoseconds around the epoch",
+  ///   |results| {
+  ///     results
+  ///       .iter()
+  ///       .zip(expected)
+  ///       .all(|(result, instant)| result.as_ref().is_ok_and(|record| record.time == instant))
+  ///   },
+  /// )
+  /// .map(drop)
+  /// # }
   /// ```
-  pub fn deserialize<'de, D>(d: D) -> Result<NaiveDateTime, D::Error>
-  where
-    D: de::Deserializer<'de>,
-  {
-    d.deserialize_i64(NanoSecondsTimestampVisitor)
-  }
-
-  pub(super) struct NanoSecondsTimestampVisitor;
-
-  impl de::Visitor<'_> for NanoSecondsTimestampVisitor {
-    type Value = NaiveDateTime;
-
-    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
-      formatter.write_str("a unix timestamp")
-    }
-
-    fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E>
-    where
-      E: de::Error,
-    {
-      DateTime::from_timestamp(value.div_euclid(1_000_000_000), (value.rem_euclid(1_000_000_000)) as u32)
-        .map(|dt| dt.naive_utc())
-        .ok_or_else(|| invalid_ts(value))
-    }
-
-    fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E>
-    where
-      E: de::Error,
-    {
-      DateTime::from_timestamp((value / 1_000_000_000) as i64, (value % 1_000_000_000) as u32)
-        .map(|dt| dt.naive_utc())
-        .ok_or_else(|| invalid_ts(value))
-    }
+  ///
+  /// # Errors
+  ///
+  /// Returns the deserializer's error for an invalid integer timestamp.
+  pub fn deserialize<'de, Decoder: de::Deserializer<'de>>(decoder: Decoder) -> Result<NaiveDateTime, Decoder::Error> {
+    decoder.deserialize_i64(NaiveTimestamp(NanoSecondsTimestampVisitor))
   }
 }
 
@@ -219,30 +171,39 @@ pub mod ts_nanoseconds {
 ///   time: Option<NaiveDateTime>,
 /// }
 ///
-/// let time = Some(
-///   NaiveDate::from_ymd_opt(2018, 5, 17)
-///     .unwrap()
-///     .and_hms_nano_opt(02, 04, 59, 918355733)
-///     .unwrap(),
-/// );
-/// let my_s = S {
-///   time: time.clone()
-/// };
-///
-/// let as_string = serde_json::to_string(&my_s)?;
-/// assert_eq!(as_string, r#"{"time":1526522699918355733}"#);
-/// let my_s: S = serde_json::from_str(&as_string)?;
-/// assert_eq!(my_s.time, time);
-/// # Ok::<(), serde_json::Error>(())
+/// # fn main() -> impl std::process::Termination {
+/// let time = NaiveDate::from_ymd_opt(2018, 5, 17)
+///   .and_then(|date| date.and_hms_nano_opt(2, 4, 59, 918_355_733));
+/// let round_trip = serde_json::to_string(&S {
+///   time,
+/// })
+/// .map(|text| {
+///   let decoded = serde_json::from_str::<S>(&text).map(|record| record.time);
+///   (text, decoded)
+/// });
+/// strict_test_support::ensure_that(
+///   round_trip,
+///   "optional naive nanosecond timestamp round trip",
+///   |reading| {
+///     reading.as_ref().is_ok_and(|(text, decoded)| {
+///       text == r#"{"time":1526522699918355733}"#
+///         && decoded.as_ref().is_ok_and(|instant| *instant == time)
+///     })
+///   },
+/// )
+/// .map(drop)
+/// # }
 /// ```
 pub mod ts_nanoseconds_option {
-  use core::fmt;
+  use core::borrow::Borrow;
 
   use serde::de;
   use serde::ser;
 
-  use super::ts_nanoseconds::NanoSecondsTimestampVisitor;
   use crate::NaiveDateTime;
+  use crate::serde::NaiveTimestamp;
+  use crate::serde::NanoSecondsTimestampVisitor;
+  use crate::serde::TimestampUnit;
 
   /// Serialize a datetime into an integer number of nanoseconds since the epoch or none
   ///
@@ -268,31 +229,29 @@ pub mod ts_nanoseconds_option {
   ///   time: Option<NaiveDateTime>,
   /// }
   ///
-  /// let my_s = S {
-  ///   time: Some(
-  ///     NaiveDate::from_ymd_opt(2018, 5, 17)
-  ///       .unwrap()
-  ///       .and_hms_nano_opt(02, 04, 59, 918355733)
-  ///       .unwrap(),
-  ///   ),
-  /// };
-  /// let as_string = serde_json::to_string(&my_s)?;
-  /// assert_eq!(as_string, r#"{"time":1526522699918355733}"#);
-  /// # Ok::<(), serde_json::Error>(())
+  /// # fn main() -> impl std::process::Termination {
+  /// let time = NaiveDate::from_ymd_opt(2018, 5, 17)
+  ///   .and_then(|date| date.and_hms_nano_opt(2, 4, 59, 918_355_733));
+  /// let encoded = serde_json::to_string(&S {
+  ///   time,
+  /// });
+  /// strict_test_support::ensure_that(
+  ///   encoded,
+  ///   "a present nanosecond timestamp encodes as an integer",
+  ///   |wire| wire.as_deref().is_ok_and(|text| text == r#"{"time":1526522699918355733}"#),
+  /// )
+  /// .map(drop)
+  /// # }
   /// ```
-  pub fn serialize<S>(opt: &Option<NaiveDateTime>, serializer: S) -> Result<S::Ok, S::Error>
+  #[allow(
+    clippy::single_call_fn,
+    reason = "supports downstream Serde encoding of optional naive timestamps as nanoseconds"
+  )]
+  pub fn serialize<Encoder>(datetime: &impl Borrow<Option<NaiveDateTime>>, serializer: Encoder) -> Result<Encoder::Ok, Encoder::Error>
   where
-    S: ser::Serializer,
+    Encoder: ser::Serializer,
   {
-    match *opt {
-      Some(ref dt) => serializer.serialize_some(
-        &dt
-          .and_utc()
-          .timestamp_nanos_opt()
-          .ok_or(ser::Error::custom("value out of range for a timestamp with nanosecond precision"))?,
-      ),
-      None => serializer.serialize_none(),
-    }
+    TimestampUnit::Nanos.serialize_optional(datetime.borrow().map(NaiveDateTime::and_utc), serializer)
   }
 
   /// Deserialize a `NaiveDateTime` from a nanosecond timestamp or none
@@ -311,58 +270,31 @@ pub mod ts_nanoseconds_option {
   ///   time: Option<NaiveDateTime>,
   /// }
   ///
-  /// let my_s: S = serde_json::from_str(r#"{ "time": 1526522699918355733 }"#)?;
-  /// let expected = DateTime::from_timestamp(1526522699, 918355733).unwrap().naive_utc();
-  /// assert_eq!(my_s, S {
-  ///   time: Some(expected),
-  /// });
-  ///
-  /// let my_s: S = serde_json::from_str(r#"{ "time": -1 }"#)?;
-  /// let expected = DateTime::from_timestamp(-1, 999_999_999).unwrap().naive_utc();
-  /// assert_eq!(my_s, S {
-  ///   time: Some(expected),
-  /// });
-  /// # Ok::<(), serde_json::Error>(())
+  /// # fn main() -> impl std::process::Termination {
+  /// let readings =
+  ///   [r#"{"time":1526522699918355733}"#, r#"{"time":-1}"#].map(serde_json::from_str::<S>);
+  /// let expected =
+  ///   [1_526_522_699_918_355_733, -1].map(|nanos| DateTime::from_timestamp_nanos(nanos).naive_utc());
+  /// strict_test_support::ensure_that(readings, "read optional signed nanoseconds", |results| {
+  ///   results
+  ///     .iter()
+  ///     .zip(expected)
+  ///     .all(|(result, instant)| result.as_ref().is_ok_and(|record| record.time == Some(instant)))
+  /// })
+  /// .map(drop)
+  /// # }
   /// ```
-  pub fn deserialize<'de, D>(d: D) -> Result<Option<NaiveDateTime>, D::Error>
-  where
-    D: de::Deserializer<'de>,
-  {
-    d.deserialize_option(OptionNanoSecondsTimestampVisitor)
-  }
-
-  struct OptionNanoSecondsTimestampVisitor;
-
-  impl<'de> de::Visitor<'de> for OptionNanoSecondsTimestampVisitor {
-    type Value = Option<NaiveDateTime>;
-
-    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
-      formatter.write_str("a unix timestamp in nanoseconds or none")
-    }
-
-    /// Deserialize a timestamp in nanoseconds since the epoch
-    fn visit_some<D>(self, d: D) -> Result<Self::Value, D::Error>
-    where
-      D: de::Deserializer<'de>,
-    {
-      d.deserialize_i64(NanoSecondsTimestampVisitor).map(Some)
-    }
-
-    /// Deserialize a timestamp in nanoseconds since the epoch
-    fn visit_none<E>(self) -> Result<Self::Value, E>
-    where
-      E: de::Error,
-    {
-      Ok(None)
-    }
-
-    /// Deserialize a timestamp in nanoseconds since the epoch
-    fn visit_unit<E>(self) -> Result<Self::Value, E>
-    where
-      E: de::Error,
-    {
-      Ok(None)
-    }
+  ///
+  /// # Errors
+  ///
+  /// Returns the deserializer's error for an invalid integer timestamp. An absent value decodes to
+  /// `None`.
+  #[allow(
+    clippy::single_call_fn,
+    reason = "supports downstream Serde decoding of optional naive timestamps encoded as nanoseconds"
+  )]
+  pub fn deserialize<'de, Decoder: de::Deserializer<'de>>(decoder: Decoder) -> Result<Option<NaiveDateTime>, Decoder::Error> {
+    TimestampUnit::Nanos.optional(decoder, NaiveTimestamp(NanoSecondsTimestampVisitor))
   }
 }
 
@@ -380,29 +312,43 @@ pub mod ts_nanoseconds_option {
 ///   time: NaiveDateTime,
 /// }
 ///
-/// let time = NaiveDate::from_ymd_opt(2018, 5, 17)
-///   .unwrap()
-///   .and_hms_micro_opt(02, 04, 59, 918355)
-///   .unwrap();
-/// let my_s = S {
-///   time: time.clone()
-/// };
-///
-/// let as_string = serde_json::to_string(&my_s)?;
-/// assert_eq!(as_string, r#"{"time":1526522699918355}"#);
-/// let my_s: S = serde_json::from_str(&as_string)?;
-/// assert_eq!(my_s.time, time);
-/// # Ok::<(), serde_json::Error>(())
+/// # fn main() -> impl std::process::Termination {
+/// let time =
+///   NaiveDate::from_ymd_opt(2018, 5, 17).and_then(|date| date.and_hms_micro_opt(2, 4, 59, 918_355));
+/// let round_trip = time.map(|time| {
+///   serde_json::to_string(&S {
+///     time,
+///   })
+///   .map(|text| {
+///     let decoded = serde_json::from_str::<S>(&text).map(|record| record.time);
+///     (text, decoded)
+///   })
+/// });
+/// strict_test_support::ensure_that(
+///   round_trip,
+///   "naive microsecond timestamp round trip",
+///   |reading| {
+///     reading.as_ref().is_some_and(|result| {
+///       result.as_ref().is_ok_and(|(text, decoded)| {
+///         text == r#"{"time":1526522699918355}"#
+///           && decoded.as_ref().is_ok_and(|instant| Some(*instant) == time)
+///       })
+///     })
+///   },
+/// )
+/// .map(drop)
+/// # }
 /// ```
 pub mod ts_microseconds {
-  use core::fmt;
+  use core::borrow::Borrow;
 
   use serde::de;
   use serde::ser;
 
-  use crate::DateTime;
   use crate::NaiveDateTime;
-  use crate::serde::invalid_ts;
+  use crate::serde::MicroSecondsTimestampVisitor;
+  use crate::serde::NaiveTimestamp;
+  use crate::serde::TimestampUnit;
 
   /// Serialize a datetime into an integer number of microseconds since the epoch
   ///
@@ -420,21 +366,35 @@ pub mod ts_microseconds {
   ///   time: NaiveDateTime,
   /// }
   ///
-  /// let my_s = S {
-  ///   time: NaiveDate::from_ymd_opt(2018, 5, 17)
-  ///     .unwrap()
-  ///     .and_hms_micro_opt(02, 04, 59, 918355)
-  ///     .unwrap(),
-  /// };
-  /// let as_string = serde_json::to_string(&my_s)?;
-  /// assert_eq!(as_string, r#"{"time":1526522699918355}"#);
-  /// # Ok::<(), serde_json::Error>(())
+  /// # fn main() -> impl std::process::Termination {
+  /// let time =
+  ///   NaiveDate::from_ymd_opt(2018, 5, 17).and_then(|date| date.and_hms_micro_opt(2, 4, 59, 918_355));
+  /// let encoded = time.map(|time| {
+  ///   serde_json::to_string(&S {
+  ///     time,
+  ///   })
+  /// });
+  /// strict_test_support::ensure_that(encoded, "encode the microsecond count", |reading| {
+  ///   reading.as_ref().is_some_and(|result| {
+  ///     result.as_deref().is_ok_and(|text| text == r#"{"time":1526522699918355}"#)
+  ///   })
+  /// })
+  /// .map(drop)
+  /// # }
   /// ```
-  pub fn serialize<S>(dt: &NaiveDateTime, serializer: S) -> Result<S::Ok, S::Error>
+  ///
+  /// # Errors
+  ///
+  /// Returns the serializer's error if it cannot encode the microseconds timestamp.
+  #[allow(
+    clippy::single_call_fn,
+    reason = "supports downstream Serde encoding of naive timestamps as microseconds"
+  )]
+  pub fn serialize<Encoder>(datetime: &impl Borrow<NaiveDateTime>, serializer: Encoder) -> Result<Encoder::Ok, Encoder::Error>
   where
-    S: ser::Serializer,
+    Encoder: ser::Serializer,
   {
-    serializer.serialize_i64(dt.and_utc().timestamp_micros())
+    TimestampUnit::Micros.serialize(datetime.borrow().and_utc(), serializer)
   }
 
   /// Deserialize a `NaiveDateTime` from a microseconds timestamp
@@ -453,52 +413,30 @@ pub mod ts_microseconds {
   ///   time: NaiveDateTime,
   /// }
   ///
-  /// let my_s: S = serde_json::from_str(r#"{ "time": 1526522699918355 }"#)?;
-  /// let expected = DateTime::from_timestamp(1526522699, 918355000).unwrap().naive_utc();
-  /// assert_eq!(my_s, S {
-  ///   time: expected
-  /// });
-  ///
-  /// let my_s: S = serde_json::from_str(r#"{ "time": -1 }"#)?;
-  /// let expected = DateTime::from_timestamp(-1, 999_999_000).unwrap().naive_utc();
-  /// assert_eq!(my_s, S {
-  ///   time: expected
-  /// });
-  /// # Ok::<(), serde_json::Error>(())
+  /// # fn main() -> impl std::process::Termination {
+  /// let readings = [r#"{"time":1526522699918355}"#, r#"{"time":-1}"#].map(serde_json::from_str::<S>);
+  /// let expected = [1_526_522_699_918_355_000, -1_000]
+  ///   .map(|nanos| DateTime::from_timestamp_nanos(nanos).naive_utc());
+  /// strict_test_support::ensure_that(
+  ///   readings,
+  ///   "read signed microseconds around the epoch",
+  ///   |results| {
+  ///     results
+  ///       .iter()
+  ///       .zip(expected)
+  ///       .all(|(result, instant)| result.as_ref().is_ok_and(|record| record.time == instant))
+  ///   },
+  /// )
+  /// .map(drop)
+  /// # }
   /// ```
-  pub fn deserialize<'de, D>(d: D) -> Result<NaiveDateTime, D::Error>
-  where
-    D: de::Deserializer<'de>,
-  {
-    d.deserialize_i64(MicroSecondsTimestampVisitor)
-  }
-
-  pub(super) struct MicroSecondsTimestampVisitor;
-
-  impl de::Visitor<'_> for MicroSecondsTimestampVisitor {
-    type Value = NaiveDateTime;
-
-    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
-      formatter.write_str("a unix timestamp")
-    }
-
-    fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E>
-    where
-      E: de::Error,
-    {
-      DateTime::from_timestamp_micros(value)
-        .map(|dt| dt.naive_utc())
-        .ok_or_else(|| invalid_ts(value))
-    }
-
-    fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E>
-    where
-      E: de::Error,
-    {
-      DateTime::from_timestamp((value / 1_000_000) as i64, ((value % 1_000_000) * 1_000) as u32)
-        .map(|dt| dt.naive_utc())
-        .ok_or_else(|| invalid_ts(value))
-    }
+  ///
+  /// # Errors
+  ///
+  /// Returns the deserializer's error for an invalid integer timestamp or a value outside the
+  /// calendar range.
+  pub fn deserialize<'de, Decoder: de::Deserializer<'de>>(decoder: Decoder) -> Result<NaiveDateTime, Decoder::Error> {
+    decoder.deserialize_i64(NaiveTimestamp(MicroSecondsTimestampVisitor))
   }
 }
 
@@ -518,30 +456,39 @@ pub mod ts_microseconds {
 ///   time: Option<NaiveDateTime>,
 /// }
 ///
-/// let time = Some(
-///   NaiveDate::from_ymd_opt(2018, 5, 17)
-///     .unwrap()
-///     .and_hms_micro_opt(02, 04, 59, 918355)
-///     .unwrap(),
-/// );
-/// let my_s = S {
-///   time: time.clone()
-/// };
-///
-/// let as_string = serde_json::to_string(&my_s)?;
-/// assert_eq!(as_string, r#"{"time":1526522699918355}"#);
-/// let my_s: S = serde_json::from_str(&as_string)?;
-/// assert_eq!(my_s.time, time);
-/// # Ok::<(), serde_json::Error>(())
+/// # fn main() -> impl std::process::Termination {
+/// let time =
+///   NaiveDate::from_ymd_opt(2018, 5, 17).and_then(|date| date.and_hms_micro_opt(2, 4, 59, 918_355));
+/// let round_trip = serde_json::to_string(&S {
+///   time,
+/// })
+/// .map(|text| {
+///   let decoded = serde_json::from_str::<S>(&text).map(|record| record.time);
+///   (text, decoded)
+/// });
+/// strict_test_support::ensure_that(
+///   round_trip,
+///   "optional naive microsecond timestamp round trip",
+///   |reading| {
+///     reading.as_ref().is_ok_and(|(text, decoded)| {
+///       text == r#"{"time":1526522699918355}"#
+///         && decoded.as_ref().is_ok_and(|instant| *instant == time)
+///     })
+///   },
+/// )
+/// .map(drop)
+/// # }
 /// ```
 pub mod ts_microseconds_option {
-  use core::fmt;
+  use core::borrow::Borrow;
 
   use serde::de;
   use serde::ser;
 
-  use super::ts_microseconds::MicroSecondsTimestampVisitor;
   use crate::NaiveDateTime;
+  use crate::serde::MicroSecondsTimestampVisitor;
+  use crate::serde::NaiveTimestamp;
+  use crate::serde::TimestampUnit;
 
   /// Serialize a datetime into an integer number of microseconds since the epoch or none
   ///
@@ -559,29 +506,36 @@ pub mod ts_microseconds_option {
   ///   time: Option<NaiveDateTime>,
   /// }
   ///
-  /// let my_s = S {
-  ///   time: Some(
-  ///     NaiveDate::from_ymd_opt(2018, 5, 17)
-  ///       .unwrap()
-  ///       .and_hms_micro_opt(02, 04, 59, 918355)
-  ///       .unwrap(),
-  ///   ),
-  /// };
-  /// let as_string = serde_json::to_string(&my_s)?;
-  /// assert_eq!(as_string, r#"{"time":1526522699918355}"#);
-  /// # Ok::<(), serde_json::Error>(())
+  /// # fn main() -> impl std::process::Termination {
+  /// let time =
+  ///   NaiveDate::from_ymd_opt(2018, 5, 17).and_then(|date| date.and_hms_micro_opt(2, 4, 59, 918_355));
+  /// let encoded = serde_json::to_string(&S {
+  ///   time,
+  /// });
+  /// strict_test_support::ensure_that(
+  ///   encoded,
+  ///   "a present microsecond timestamp encodes as an integer",
+  ///   |wire| wire.as_deref().is_ok_and(|text| text == r#"{"time":1526522699918355}"#),
+  /// )
+  /// .map(drop)
+  /// # }
   /// ```
-  pub fn serialize<S>(opt: &Option<NaiveDateTime>, serializer: S) -> Result<S::Ok, S::Error>
+  ///
+  /// # Errors
+  ///
+  /// Returns the serializer's error if it cannot encode the optional microseconds timestamp.
+  #[allow(
+    clippy::single_call_fn,
+    reason = "supports downstream Serde encoding of optional naive timestamps as microseconds"
+  )]
+  pub fn serialize<Encoder>(datetime: &impl Borrow<Option<NaiveDateTime>>, serializer: Encoder) -> Result<Encoder::Ok, Encoder::Error>
   where
-    S: ser::Serializer,
+    Encoder: ser::Serializer,
   {
-    match *opt {
-      Some(ref dt) => serializer.serialize_some(&dt.and_utc().timestamp_micros()),
-      None => serializer.serialize_none(),
-    }
+    TimestampUnit::Micros.serialize_optional(datetime.borrow().map(NaiveDateTime::and_utc), serializer)
   }
 
-  /// Deserialize a `NaiveDateTime` from a nanosecond timestamp or none
+  /// Deserialize a `NaiveDateTime` from a microsecond timestamp or none
   ///
   /// Intended for use with `serde`s `deserialize_with` attribute.
   ///
@@ -597,58 +551,30 @@ pub mod ts_microseconds_option {
   ///   time: Option<NaiveDateTime>,
   /// }
   ///
-  /// let my_s: S = serde_json::from_str(r#"{ "time": 1526522699918355 }"#)?;
-  /// let expected = DateTime::from_timestamp(1526522699, 918355000).unwrap().naive_utc();
-  /// assert_eq!(my_s, S {
-  ///   time: Some(expected),
-  /// });
-  ///
-  /// let my_s: S = serde_json::from_str(r#"{ "time": -1 }"#)?;
-  /// let expected = DateTime::from_timestamp(-1, 999_999_000).unwrap().naive_utc();
-  /// assert_eq!(my_s, S {
-  ///   time: Some(expected),
-  /// });
-  /// # Ok::<(), serde_json::Error>(())
+  /// # fn main() -> impl std::process::Termination {
+  /// let readings = [r#"{"time":1526522699918355}"#, r#"{"time":-1}"#].map(serde_json::from_str::<S>);
+  /// let expected = [1_526_522_699_918_355_000, -1_000]
+  ///   .map(|nanos| DateTime::from_timestamp_nanos(nanos).naive_utc());
+  /// strict_test_support::ensure_that(readings, "read optional signed microseconds", |results| {
+  ///   results
+  ///     .iter()
+  ///     .zip(expected)
+  ///     .all(|(result, instant)| result.as_ref().is_ok_and(|record| record.time == Some(instant)))
+  /// })
+  /// .map(drop)
+  /// # }
   /// ```
-  pub fn deserialize<'de, D>(d: D) -> Result<Option<NaiveDateTime>, D::Error>
-  where
-    D: de::Deserializer<'de>,
-  {
-    d.deserialize_option(OptionMicroSecondsTimestampVisitor)
-  }
-
-  struct OptionMicroSecondsTimestampVisitor;
-
-  impl<'de> de::Visitor<'de> for OptionMicroSecondsTimestampVisitor {
-    type Value = Option<NaiveDateTime>;
-
-    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
-      formatter.write_str("a unix timestamp in microseconds or none")
-    }
-
-    /// Deserialize a timestamp in microseconds since the epoch
-    fn visit_some<D>(self, d: D) -> Result<Self::Value, D::Error>
-    where
-      D: de::Deserializer<'de>,
-    {
-      d.deserialize_i64(MicroSecondsTimestampVisitor).map(Some)
-    }
-
-    /// Deserialize a timestamp in microseconds since the epoch
-    fn visit_none<E>(self) -> Result<Self::Value, E>
-    where
-      E: de::Error,
-    {
-      Ok(None)
-    }
-
-    /// Deserialize a timestamp in microseconds since the epoch
-    fn visit_unit<E>(self) -> Result<Self::Value, E>
-    where
-      E: de::Error,
-    {
-      Ok(None)
-    }
+  ///
+  /// # Errors
+  ///
+  /// Returns the deserializer's error for an invalid integer timestamp or a value outside the
+  /// calendar range. An absent value decodes to `None`.
+  #[allow(
+    clippy::single_call_fn,
+    reason = "supports downstream Serde decoding of optional naive timestamps encoded as microseconds"
+  )]
+  pub fn deserialize<'de, Decoder: de::Deserializer<'de>>(decoder: Decoder) -> Result<Option<NaiveDateTime>, Decoder::Error> {
+    TimestampUnit::Micros.optional(decoder, NaiveTimestamp(MicroSecondsTimestampVisitor))
   }
 }
 
@@ -666,29 +592,43 @@ pub mod ts_microseconds_option {
 ///   time: NaiveDateTime,
 /// }
 ///
-/// let time = NaiveDate::from_ymd_opt(2018, 5, 17)
-///   .unwrap()
-///   .and_hms_milli_opt(02, 04, 59, 918)
-///   .unwrap();
-/// let my_s = S {
-///   time: time.clone()
-/// };
-///
-/// let as_string = serde_json::to_string(&my_s)?;
-/// assert_eq!(as_string, r#"{"time":1526522699918}"#);
-/// let my_s: S = serde_json::from_str(&as_string)?;
-/// assert_eq!(my_s.time, time);
-/// # Ok::<(), serde_json::Error>(())
+/// # fn main() -> impl std::process::Termination {
+/// let time =
+///   NaiveDate::from_ymd_opt(2018, 5, 17).and_then(|date| date.and_hms_milli_opt(2, 4, 59, 918));
+/// let round_trip = time.map(|time| {
+///   serde_json::to_string(&S {
+///     time,
+///   })
+///   .map(|text| {
+///     let decoded = serde_json::from_str::<S>(&text).map(|record| record.time);
+///     (text, decoded)
+///   })
+/// });
+/// strict_test_support::ensure_that(
+///   round_trip,
+///   "naive millisecond timestamp round trip",
+///   |reading| {
+///     reading.as_ref().is_some_and(|result| {
+///       result.as_ref().is_ok_and(|(text, decoded)| {
+///         text == r#"{"time":1526522699918}"#
+///           && decoded.as_ref().is_ok_and(|instant| Some(*instant) == time)
+///       })
+///     })
+///   },
+/// )
+/// .map(drop)
+/// # }
 /// ```
 pub mod ts_milliseconds {
-  use core::fmt;
+  use core::borrow::Borrow;
 
   use serde::de;
   use serde::ser;
 
-  use crate::DateTime;
   use crate::NaiveDateTime;
-  use crate::serde::invalid_ts;
+  use crate::serde::MilliSecondsTimestampVisitor;
+  use crate::serde::NaiveTimestamp;
+  use crate::serde::TimestampUnit;
 
   /// Serialize a datetime into an integer number of milliseconds since the epoch
   ///
@@ -706,21 +646,35 @@ pub mod ts_milliseconds {
   ///   time: NaiveDateTime,
   /// }
   ///
-  /// let my_s = S {
-  ///   time: NaiveDate::from_ymd_opt(2018, 5, 17)
-  ///     .unwrap()
-  ///     .and_hms_milli_opt(02, 04, 59, 918)
-  ///     .unwrap(),
-  /// };
-  /// let as_string = serde_json::to_string(&my_s)?;
-  /// assert_eq!(as_string, r#"{"time":1526522699918}"#);
-  /// # Ok::<(), serde_json::Error>(())
+  /// # fn main() -> impl std::process::Termination {
+  /// let time =
+  ///   NaiveDate::from_ymd_opt(2018, 5, 17).and_then(|date| date.and_hms_milli_opt(2, 4, 59, 918));
+  /// let encoded = time.map(|time| {
+  ///   serde_json::to_string(&S {
+  ///     time,
+  ///   })
+  /// });
+  /// strict_test_support::ensure_that(encoded, "encode the millisecond count", |reading| {
+  ///   reading
+  ///     .as_ref()
+  ///     .is_some_and(|result| result.as_deref().is_ok_and(|text| text == r#"{"time":1526522699918}"#))
+  /// })
+  /// .map(drop)
+  /// # }
   /// ```
-  pub fn serialize<S>(dt: &NaiveDateTime, serializer: S) -> Result<S::Ok, S::Error>
+  ///
+  /// # Errors
+  ///
+  /// Returns the serializer's error if it cannot encode the milliseconds timestamp.
+  #[allow(
+    clippy::single_call_fn,
+    reason = "supports downstream Serde encoding of naive timestamps as milliseconds"
+  )]
+  pub fn serialize<Encoder>(datetime: &impl Borrow<NaiveDateTime>, serializer: Encoder) -> Result<Encoder::Ok, Encoder::Error>
   where
-    S: ser::Serializer,
+    Encoder: ser::Serializer,
   {
-    serializer.serialize_i64(dt.and_utc().timestamp_millis())
+    TimestampUnit::Millis.serialize(datetime.borrow().and_utc(), serializer)
   }
 
   /// Deserialize a `NaiveDateTime` from a milliseconds timestamp
@@ -739,52 +693,30 @@ pub mod ts_milliseconds {
   ///   time: NaiveDateTime,
   /// }
   ///
-  /// let my_s: S = serde_json::from_str(r#"{ "time": 1526522699918 }"#)?;
-  /// let expected = DateTime::from_timestamp(1526522699, 918000000).unwrap().naive_utc();
-  /// assert_eq!(my_s, S {
-  ///   time: expected
-  /// });
-  ///
-  /// let my_s: S = serde_json::from_str(r#"{ "time": -1 }"#)?;
-  /// let expected = DateTime::from_timestamp(-1, 999_000_000).unwrap().naive_utc();
-  /// assert_eq!(my_s, S {
-  ///   time: expected
-  /// });
-  /// # Ok::<(), serde_json::Error>(())
+  /// # fn main() -> impl std::process::Termination {
+  /// let readings = [r#"{"time":1526522699918}"#, r#"{"time":-1}"#].map(serde_json::from_str::<S>);
+  /// let expected = [1_526_522_699_918_000_000, -1_000_000]
+  ///   .map(|nanos| DateTime::from_timestamp_nanos(nanos).naive_utc());
+  /// strict_test_support::ensure_that(
+  ///   readings,
+  ///   "read signed milliseconds around the epoch",
+  ///   |results| {
+  ///     results
+  ///       .iter()
+  ///       .zip(expected)
+  ///       .all(|(result, instant)| result.as_ref().is_ok_and(|record| record.time == instant))
+  ///   },
+  /// )
+  /// .map(drop)
+  /// # }
   /// ```
-  pub fn deserialize<'de, D>(d: D) -> Result<NaiveDateTime, D::Error>
-  where
-    D: de::Deserializer<'de>,
-  {
-    d.deserialize_i64(MilliSecondsTimestampVisitor)
-  }
-
-  pub(super) struct MilliSecondsTimestampVisitor;
-
-  impl de::Visitor<'_> for MilliSecondsTimestampVisitor {
-    type Value = NaiveDateTime;
-
-    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
-      formatter.write_str("a unix timestamp")
-    }
-
-    fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E>
-    where
-      E: de::Error,
-    {
-      DateTime::from_timestamp_millis(value)
-        .map(|dt| dt.naive_utc())
-        .ok_or_else(|| invalid_ts(value))
-    }
-
-    fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E>
-    where
-      E: de::Error,
-    {
-      DateTime::from_timestamp((value / 1000) as i64, ((value % 1000) * 1_000_000) as u32)
-        .map(|dt| dt.naive_utc())
-        .ok_or_else(|| invalid_ts(value))
-    }
+  ///
+  /// # Errors
+  ///
+  /// Returns the deserializer's error for an invalid integer timestamp or a value outside the
+  /// calendar range.
+  pub fn deserialize<'de, Decoder: de::Deserializer<'de>>(decoder: Decoder) -> Result<NaiveDateTime, Decoder::Error> {
+    decoder.deserialize_i64(NaiveTimestamp(MilliSecondsTimestampVisitor))
   }
 }
 
@@ -804,30 +736,39 @@ pub mod ts_milliseconds {
 ///   time: Option<NaiveDateTime>,
 /// }
 ///
-/// let time = Some(
-///   NaiveDate::from_ymd_opt(2018, 5, 17)
-///     .unwrap()
-///     .and_hms_milli_opt(02, 04, 59, 918)
-///     .unwrap(),
-/// );
-/// let my_s = S {
-///   time: time.clone()
-/// };
-///
-/// let as_string = serde_json::to_string(&my_s)?;
-/// assert_eq!(as_string, r#"{"time":1526522699918}"#);
-/// let my_s: S = serde_json::from_str(&as_string)?;
-/// assert_eq!(my_s.time, time);
-/// # Ok::<(), serde_json::Error>(())
+/// # fn main() -> impl std::process::Termination {
+/// let time =
+///   NaiveDate::from_ymd_opt(2018, 5, 17).and_then(|date| date.and_hms_milli_opt(2, 4, 59, 918));
+/// let round_trip = serde_json::to_string(&S {
+///   time,
+/// })
+/// .map(|text| {
+///   let decoded = serde_json::from_str::<S>(&text).map(|record| record.time);
+///   (text, decoded)
+/// });
+/// strict_test_support::ensure_that(
+///   round_trip,
+///   "optional naive millisecond timestamp round trip",
+///   |reading| {
+///     reading.as_ref().is_ok_and(|(text, decoded)| {
+///       text == r#"{"time":1526522699918}"#
+///         && decoded.as_ref().is_ok_and(|instant| *instant == time)
+///     })
+///   },
+/// )
+/// .map(drop)
+/// # }
 /// ```
 pub mod ts_milliseconds_option {
-  use core::fmt;
+  use core::borrow::Borrow;
 
   use serde::de;
   use serde::ser;
 
-  use super::ts_milliseconds::MilliSecondsTimestampVisitor;
   use crate::NaiveDateTime;
+  use crate::serde::MilliSecondsTimestampVisitor;
+  use crate::serde::NaiveTimestamp;
+  use crate::serde::TimestampUnit;
 
   /// Serialize a datetime into an integer number of milliseconds since the epoch or none
   ///
@@ -845,26 +786,33 @@ pub mod ts_milliseconds_option {
   ///   time: Option<NaiveDateTime>,
   /// }
   ///
-  /// let my_s = S {
-  ///   time: Some(
-  ///     NaiveDate::from_ymd_opt(2018, 5, 17)
-  ///       .unwrap()
-  ///       .and_hms_milli_opt(02, 04, 59, 918)
-  ///       .unwrap(),
-  ///   ),
-  /// };
-  /// let as_string = serde_json::to_string(&my_s)?;
-  /// assert_eq!(as_string, r#"{"time":1526522699918}"#);
-  /// # Ok::<(), serde_json::Error>(())
+  /// # fn main() -> impl std::process::Termination {
+  /// let time =
+  ///   NaiveDate::from_ymd_opt(2018, 5, 17).and_then(|date| date.and_hms_milli_opt(2, 4, 59, 918));
+  /// let encoded = serde_json::to_string(&S {
+  ///   time,
+  /// });
+  /// strict_test_support::ensure_that(
+  ///   encoded,
+  ///   "a present millisecond timestamp encodes as an integer",
+  ///   |wire| wire.as_deref().is_ok_and(|text| text == r#"{"time":1526522699918}"#),
+  /// )
+  /// .map(drop)
+  /// # }
   /// ```
-  pub fn serialize<S>(opt: &Option<NaiveDateTime>, serializer: S) -> Result<S::Ok, S::Error>
+  ///
+  /// # Errors
+  ///
+  /// Returns the serializer's error if it cannot encode the optional milliseconds timestamp.
+  #[allow(
+    clippy::single_call_fn,
+    reason = "supports downstream Serde encoding of optional naive timestamps as milliseconds"
+  )]
+  pub fn serialize<Encoder>(datetime: &impl Borrow<Option<NaiveDateTime>>, serializer: Encoder) -> Result<Encoder::Ok, Encoder::Error>
   where
-    S: ser::Serializer,
+    Encoder: ser::Serializer,
   {
-    match *opt {
-      Some(ref dt) => serializer.serialize_some(&dt.and_utc().timestamp_millis()),
-      None => serializer.serialize_none(),
-    }
+    TimestampUnit::Millis.serialize_optional(datetime.borrow().map(NaiveDateTime::and_utc), serializer)
   }
 
   /// Deserialize a `NaiveDateTime` from a millisecond timestamp or none
@@ -883,58 +831,30 @@ pub mod ts_milliseconds_option {
   ///   time: Option<NaiveDateTime>,
   /// }
   ///
-  /// let my_s: S = serde_json::from_str(r#"{ "time": 1526522699918 }"#)?;
-  /// let expected = DateTime::from_timestamp(1526522699, 918000000).unwrap().naive_utc();
-  /// assert_eq!(my_s, S {
-  ///   time: Some(expected),
-  /// });
-  ///
-  /// let my_s: S = serde_json::from_str(r#"{ "time": -1 }"#)?;
-  /// let expected = DateTime::from_timestamp(-1, 999_000_000).unwrap().naive_utc();
-  /// assert_eq!(my_s, S {
-  ///   time: Some(expected),
-  /// });
-  /// # Ok::<(), serde_json::Error>(())
+  /// # fn main() -> impl std::process::Termination {
+  /// let readings = [r#"{"time":1526522699918}"#, r#"{"time":-1}"#].map(serde_json::from_str::<S>);
+  /// let expected = [1_526_522_699_918_000_000, -1_000_000]
+  ///   .map(|nanos| DateTime::from_timestamp_nanos(nanos).naive_utc());
+  /// strict_test_support::ensure_that(readings, "read optional signed milliseconds", |results| {
+  ///   results
+  ///     .iter()
+  ///     .zip(expected)
+  ///     .all(|(result, instant)| result.as_ref().is_ok_and(|record| record.time == Some(instant)))
+  /// })
+  /// .map(drop)
+  /// # }
   /// ```
-  pub fn deserialize<'de, D>(d: D) -> Result<Option<NaiveDateTime>, D::Error>
-  where
-    D: de::Deserializer<'de>,
-  {
-    d.deserialize_option(OptionMilliSecondsTimestampVisitor)
-  }
-
-  struct OptionMilliSecondsTimestampVisitor;
-
-  impl<'de> de::Visitor<'de> for OptionMilliSecondsTimestampVisitor {
-    type Value = Option<NaiveDateTime>;
-
-    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
-      formatter.write_str("a unix timestamp in milliseconds or none")
-    }
-
-    /// Deserialize a timestamp in milliseconds since the epoch
-    fn visit_some<D>(self, d: D) -> Result<Self::Value, D::Error>
-    where
-      D: de::Deserializer<'de>,
-    {
-      d.deserialize_i64(MilliSecondsTimestampVisitor).map(Some)
-    }
-
-    /// Deserialize a timestamp in milliseconds since the epoch
-    fn visit_none<E>(self) -> Result<Self::Value, E>
-    where
-      E: de::Error,
-    {
-      Ok(None)
-    }
-
-    /// Deserialize a timestamp in milliseconds since the epoch
-    fn visit_unit<E>(self) -> Result<Self::Value, E>
-    where
-      E: de::Error,
-    {
-      Ok(None)
-    }
+  ///
+  /// # Errors
+  ///
+  /// Returns the deserializer's error for an invalid integer timestamp or a value outside the
+  /// calendar range. An absent value decodes to `None`.
+  #[allow(
+    clippy::single_call_fn,
+    reason = "supports downstream Serde decoding of optional naive timestamps encoded as milliseconds"
+  )]
+  pub fn deserialize<'de, Decoder: de::Deserializer<'de>>(decoder: Decoder) -> Result<Option<NaiveDateTime>, Decoder::Error> {
+    TimestampUnit::Millis.optional(decoder, NaiveTimestamp(MilliSecondsTimestampVisitor))
   }
 }
 
@@ -952,26 +872,38 @@ pub mod ts_milliseconds_option {
 ///   time: NaiveDateTime,
 /// }
 ///
-/// let time = NaiveDate::from_ymd_opt(2015, 5, 15).unwrap().and_hms_opt(10, 0, 0).unwrap();
-/// let my_s = S {
-///   time: time.clone()
-/// };
-///
-/// let as_string = serde_json::to_string(&my_s)?;
-/// assert_eq!(as_string, r#"{"time":1431684000}"#);
-/// let my_s: S = serde_json::from_str(&as_string)?;
-/// assert_eq!(my_s.time, time);
-/// # Ok::<(), serde_json::Error>(())
+/// # fn main() -> impl std::process::Termination {
+/// let time = NaiveDate::from_ymd_opt(2015, 5, 15).and_then(|date| date.and_hms_opt(10, 0, 0));
+/// let round_trip = time.map(|time| {
+///   serde_json::to_string(&S {
+///     time,
+///   })
+///   .map(|text| {
+///     let decoded = serde_json::from_str::<S>(&text).map(|record| record.time);
+///     (text, decoded)
+///   })
+/// });
+/// strict_test_support::ensure_that(round_trip, "naive second timestamp round trip", |reading| {
+///   reading.as_ref().is_some_and(|result| {
+///     result.as_ref().is_ok_and(|(text, decoded)| {
+///       text == r#"{"time":1431684000}"#
+///         && decoded.as_ref().is_ok_and(|instant| Some(*instant) == time)
+///     })
+///   })
+/// })
+/// .map(drop)
+/// # }
 /// ```
 pub mod ts_seconds {
-  use core::fmt;
+  use core::borrow::Borrow;
 
   use serde::de;
   use serde::ser;
 
-  use crate::DateTime;
   use crate::NaiveDateTime;
-  use crate::serde::invalid_ts;
+  use crate::serde::NaiveTimestamp;
+  use crate::serde::SecondsTimestampVisitor;
+  use crate::serde::TimestampUnit;
 
   /// Serialize a datetime into an integer number of seconds since the epoch
   ///
@@ -989,18 +921,34 @@ pub mod ts_seconds {
   ///   time: NaiveDateTime,
   /// }
   ///
-  /// let my_s = S {
-  ///   time: NaiveDate::from_ymd_opt(2015, 5, 15).unwrap().and_hms_opt(10, 0, 0).unwrap(),
-  /// };
-  /// let as_string = serde_json::to_string(&my_s)?;
-  /// assert_eq!(as_string, r#"{"time":1431684000}"#);
-  /// # Ok::<(), serde_json::Error>(())
+  /// # fn main() -> impl std::process::Termination {
+  /// let time = NaiveDate::from_ymd_opt(2015, 5, 15).and_then(|date| date.and_hms_opt(10, 0, 0));
+  /// let encoded = time.map(|time| {
+  ///   serde_json::to_string(&S {
+  ///     time,
+  ///   })
+  /// });
+  /// strict_test_support::ensure_that(encoded, "encode the whole-second count", |reading| {
+  ///   reading
+  ///     .as_ref()
+  ///     .is_some_and(|result| result.as_deref().is_ok_and(|text| text == r#"{"time":1431684000}"#))
+  /// })
+  /// .map(drop)
+  /// # }
   /// ```
-  pub fn serialize<S>(dt: &NaiveDateTime, serializer: S) -> Result<S::Ok, S::Error>
+  ///
+  /// # Errors
+  ///
+  /// Returns the serializer's error if it cannot encode the seconds timestamp.
+  #[allow(
+    clippy::single_call_fn,
+    reason = "supports downstream Serde encoding of naive timestamps as seconds"
+  )]
+  pub fn serialize<Encoder>(datetime: &impl Borrow<NaiveDateTime>, serializer: Encoder) -> Result<Encoder::Ok, Encoder::Error>
   where
-    S: ser::Serializer,
+    Encoder: ser::Serializer,
   {
-    serializer.serialize_i64(dt.and_utc().timestamp())
+    TimestampUnit::Seconds.serialize(datetime.borrow().and_utc(), serializer)
   }
 
   /// Deserialize a `NaiveDateTime` from a seconds timestamp
@@ -1019,50 +967,22 @@ pub mod ts_seconds {
   ///   time: NaiveDateTime,
   /// }
   ///
-  /// let my_s: S = serde_json::from_str(r#"{ "time": 1431684000 }"#)?;
-  /// let expected = DateTime::from_timestamp_secs(1431684000).unwrap().naive_utc();
-  /// assert_eq!(my_s, S {
-  ///   time: expected
-  /// });
-  /// # Ok::<(), serde_json::Error>(())
+  /// # fn main() -> impl std::process::Termination {
+  /// let parsed = serde_json::from_str::<S>(r#"{"time":1431684000}"#);
+  /// let expected = DateTime::from_timestamp_nanos(1_431_684_000_000_000_000).naive_utc();
+  /// strict_test_support::ensure_that(parsed, "read whole seconds as a naive datetime", |result| {
+  ///   result.as_ref().is_ok_and(|record| record.time == expected)
+  /// })
+  /// .map(drop)
+  /// # }
   /// ```
-  pub fn deserialize<'de, D>(d: D) -> Result<NaiveDateTime, D::Error>
-  where
-    D: de::Deserializer<'de>,
-  {
-    d.deserialize_i64(SecondsTimestampVisitor)
-  }
-
-  pub(super) struct SecondsTimestampVisitor;
-
-  impl de::Visitor<'_> for SecondsTimestampVisitor {
-    type Value = NaiveDateTime;
-
-    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
-      formatter.write_str("a unix timestamp")
-    }
-
-    fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E>
-    where
-      E: de::Error,
-    {
-      DateTime::from_timestamp_secs(value)
-        .map(|dt| dt.naive_utc())
-        .ok_or_else(|| invalid_ts(value))
-    }
-
-    fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E>
-    where
-      E: de::Error,
-    {
-      if value > i64::MAX as u64 {
-        Err(invalid_ts(value))
-      } else {
-        DateTime::from_timestamp_secs(value as i64)
-          .map(|dt| dt.naive_utc())
-          .ok_or_else(|| invalid_ts(value))
-      }
-    }
+  ///
+  /// # Errors
+  ///
+  /// Returns the deserializer's error for an invalid integer timestamp or a value outside the
+  /// calendar range.
+  pub fn deserialize<'de, Decoder: de::Deserializer<'de>>(decoder: Decoder) -> Result<NaiveDateTime, Decoder::Error> {
+    decoder.deserialize_i64(NaiveTimestamp(SecondsTimestampVisitor))
   }
 }
 
@@ -1082,25 +1002,37 @@ pub mod ts_seconds {
 ///   time: Option<NaiveDateTime>,
 /// }
 ///
-/// let time = Some(NaiveDate::from_ymd_opt(2018, 5, 17).unwrap().and_hms_opt(02, 04, 59).unwrap());
-/// let my_s = S {
-///   time: time.clone()
-/// };
-///
-/// let as_string = serde_json::to_string(&my_s)?;
-/// assert_eq!(as_string, r#"{"time":1526522699}"#);
-/// let my_s: S = serde_json::from_str(&as_string)?;
-/// assert_eq!(my_s.time, time);
-/// # Ok::<(), serde_json::Error>(())
+/// # fn main() -> impl std::process::Termination {
+/// let time = NaiveDate::from_ymd_opt(2018, 5, 17).and_then(|date| date.and_hms_opt(2, 4, 59));
+/// let round_trip = serde_json::to_string(&S {
+///   time,
+/// })
+/// .map(|text| {
+///   let decoded = serde_json::from_str::<S>(&text).map(|record| record.time);
+///   (text, decoded)
+/// });
+/// strict_test_support::ensure_that(
+///   round_trip,
+///   "optional naive second timestamp round trip",
+///   |reading| {
+///     reading.as_ref().is_ok_and(|(text, decoded)| {
+///       text == r#"{"time":1526522699}"# && decoded.as_ref().is_ok_and(|instant| *instant == time)
+///     })
+///   },
+/// )
+/// .map(drop)
+/// # }
 /// ```
 pub mod ts_seconds_option {
-  use core::fmt;
+  use core::borrow::Borrow;
 
   use serde::de;
   use serde::ser;
 
-  use super::ts_seconds::SecondsTimestampVisitor;
   use crate::NaiveDateTime;
+  use crate::serde::NaiveTimestamp;
+  use crate::serde::SecondsTimestampVisitor;
+  use crate::serde::TimestampUnit;
 
   /// Serialize a datetime into an integer number of seconds since the epoch or none
   ///
@@ -1118,22 +1050,32 @@ pub mod ts_seconds_option {
   ///   time: Option<NaiveDateTime>,
   /// }
   ///
-  /// let expected = NaiveDate::from_ymd_opt(2018, 5, 17).unwrap().and_hms_opt(02, 04, 59).unwrap();
-  /// let my_s = S {
-  ///   time: Some(expected),
-  /// };
-  /// let as_string = serde_json::to_string(&my_s)?;
-  /// assert_eq!(as_string, r#"{"time":1526522699}"#);
-  /// # Ok::<(), serde_json::Error>(())
+  /// # fn main() -> impl std::process::Termination {
+  /// let time = NaiveDate::from_ymd_opt(2018, 5, 17).and_then(|date| date.and_hms_opt(2, 4, 59));
+  /// let encoded = serde_json::to_string(&S {
+  ///   time,
+  /// });
+  /// strict_test_support::ensure_that(
+  ///   encoded,
+  ///   "a present second timestamp encodes as an integer",
+  ///   |wire| wire.as_deref().is_ok_and(|text| text == r#"{"time":1526522699}"#),
+  /// )
+  /// .map(drop)
+  /// # }
   /// ```
-  pub fn serialize<S>(opt: &Option<NaiveDateTime>, serializer: S) -> Result<S::Ok, S::Error>
+  ///
+  /// # Errors
+  ///
+  /// Returns the serializer's error if it cannot encode the optional seconds timestamp.
+  #[allow(
+    clippy::single_call_fn,
+    reason = "supports downstream Serde encoding of optional naive timestamps as seconds"
+  )]
+  pub fn serialize<Encoder>(datetime: &impl Borrow<Option<NaiveDateTime>>, serializer: Encoder) -> Result<Encoder::Ok, Encoder::Error>
   where
-    S: ser::Serializer,
+    Encoder: ser::Serializer,
   {
-    match *opt {
-      Some(ref dt) => serializer.serialize_some(&dt.and_utc().timestamp()),
-      None => serializer.serialize_none(),
-    }
+    TimestampUnit::Seconds.serialize_optional(datetime.borrow().map(NaiveDateTime::and_utc), serializer)
   }
 
   /// Deserialize a `NaiveDateTime` from a second timestamp or none
@@ -1152,232 +1094,209 @@ pub mod ts_seconds_option {
   ///   time: Option<NaiveDateTime>,
   /// }
   ///
-  /// let my_s: S = serde_json::from_str(r#"{ "time": 1431684000 }"#)?;
-  /// let expected = DateTime::from_timestamp_secs(1431684000).unwrap().naive_utc();
-  /// assert_eq!(my_s, S {
-  ///   time: Some(expected),
-  /// });
-  /// # Ok::<(), serde_json::Error>(())
+  /// # fn main() -> impl std::process::Termination {
+  /// let parsed = serde_json::from_str::<S>(r#"{"time":1431684000}"#);
+  /// let expected = DateTime::from_timestamp_nanos(1_431_684_000_000_000_000).naive_utc();
+  /// strict_test_support::ensure_that(parsed, "read a present second timestamp", |result| {
+  ///   result.as_ref().is_ok_and(|record| record.time == Some(expected))
+  /// })
+  /// .map(drop)
+  /// # }
   /// ```
-  pub fn deserialize<'de, D>(d: D) -> Result<Option<NaiveDateTime>, D::Error>
-  where
-    D: de::Deserializer<'de>,
-  {
-    d.deserialize_option(OptionSecondsTimestampVisitor)
-  }
-
-  struct OptionSecondsTimestampVisitor;
-
-  impl<'de> de::Visitor<'de> for OptionSecondsTimestampVisitor {
-    type Value = Option<NaiveDateTime>;
-
-    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
-      formatter.write_str("a unix timestamp in seconds or none")
-    }
-
-    /// Deserialize a timestamp in seconds since the epoch
-    fn visit_some<D>(self, d: D) -> Result<Self::Value, D::Error>
-    where
-      D: de::Deserializer<'de>,
-    {
-      d.deserialize_i64(SecondsTimestampVisitor).map(Some)
-    }
-
-    /// Deserialize a timestamp in seconds since the epoch
-    fn visit_none<E>(self) -> Result<Self::Value, E>
-    where
-      E: de::Error,
-    {
-      Ok(None)
-    }
-
-    /// Deserialize a timestamp in seconds since the epoch
-    fn visit_unit<E>(self) -> Result<Self::Value, E>
-    where
-      E: de::Error,
-    {
-      Ok(None)
-    }
+  ///
+  /// # Errors
+  ///
+  /// Returns the deserializer's error for an invalid integer timestamp or a value outside the
+  /// calendar range. An absent value decodes to `None`.
+  #[allow(
+    clippy::single_call_fn,
+    reason = "supports downstream Serde decoding of optional naive timestamps encoded as seconds"
+  )]
+  pub fn deserialize<'de, Decoder: de::Deserializer<'de>>(decoder: Decoder) -> Result<Option<NaiveDateTime>, Decoder::Error> {
+    TimestampUnit::Seconds.optional(decoder, NaiveTimestamp(SecondsTimestampVisitor))
   }
 }
 
 #[cfg(test)]
 mod tests {
-  use bincode::deserialize;
-  use bincode::serialize;
   use serde_derive::Deserialize;
   use serde_derive::Serialize;
+  use serde_json::error::Category;
 
+  use super::ts_microseconds;
+  use super::ts_microseconds_option;
+  use super::ts_milliseconds;
+  use super::ts_milliseconds_option;
+  use super::ts_nanoseconds;
+  use super::ts_seconds;
+  use super::ts_seconds_option;
+  use crate::BinaryReading;
   use crate::DateTime;
   use crate::NaiveDate;
   use crate::NaiveDateTime;
-  use crate::TimeZone;
   use crate::Utc;
+  use crate::check_binary;
+  use crate::serde::CalendarDecodingFailure;
+  use crate::serde::CalendarEncodingFailure;
+  use crate::serde::FractionalTimestampCodec;
+  use crate::serde::OptionalTimestampCodec;
+  use crate::serde::TimestampWire;
+  use crate::serde::check_calendar_decoding;
+  use crate::serde::check_calendar_encoding;
+  use crate::serde::check_negative_timestamp_fractions;
+  use crate::serde::check_optional_timestamps;
   use crate::serde::ts_nanoseconds_option;
 
-  #[test]
-  fn test_serde_serialize() {
-    assert_eq!(
-      serde_json::to_string(
-        &NaiveDate::from_ymd_opt(2016, 7, 8)
-          .unwrap()
-          .and_hms_milli_opt(9, 10, 48, 90)
-          .unwrap()
-      )
-      .ok(),
-      Some(r#""2016-07-08T09:10:48.090""#.into())
-    );
-    assert_eq!(
-      serde_json::to_string(&NaiveDate::from_ymd_opt(2014, 7, 24).unwrap().and_hms_opt(12, 34, 6).unwrap()).ok(),
-      Some(r#""2014-07-24T12:34:06""#.into())
-    );
-    assert_eq!(
-      serde_json::to_string(
-        &NaiveDate::from_ymd_opt(0, 1, 1)
-          .unwrap()
-          .and_hms_milli_opt(0, 0, 59, 1_000)
-          .unwrap()
-      )
-      .ok(),
-      Some(r#""0000-01-01T00:00:60""#.into())
-    );
-    assert_eq!(
-      serde_json::to_string(
-        &NaiveDate::from_ymd_opt(-1, 12, 31)
-          .unwrap()
-          .and_hms_nano_opt(23, 59, 59, 7)
-          .unwrap()
-      )
-      .ok(),
-      Some(r#""-0001-12-31T23:59:59.000000007""#.into())
-    );
-    assert_eq!(
-      serde_json::to_string(&NaiveDate::MIN.and_hms_opt(0, 0, 0).unwrap()).ok(),
-      Some(r#""-262143-01-01T00:00:00""#.into())
-    );
-    assert_eq!(
-      serde_json::to_string(&NaiveDate::MAX.and_hms_nano_opt(23, 59, 59, 1_999_999_999).unwrap()).ok(),
-      Some(r#""+262142-12-31T23:59:60.999999999""#.into())
-    );
+  /// Calendar samples and their canonical JSON string encodings.
+  fn canonical_readings() -> [(Option<NaiveDateTime>, &'static str); 6] {
+    [
+      (
+        NaiveDate::from_ymd_opt(2016, 7, 8).and_then(|day| day.and_hms_milli_opt(9, 10, 48, 90)),
+        r#""2016-07-08T09:10:48.090""#,
+      ),
+      (
+        NaiveDate::from_ymd_opt(2014, 7, 24).and_then(|day| day.and_hms_opt(12, 34, 6)),
+        r#""2014-07-24T12:34:06""#,
+      ),
+      (
+        NaiveDate::from_ymd_opt(0, 1, 1).and_then(|day| day.and_hms_milli_opt(0, 0, 59, 1000)),
+        r#""0000-01-01T00:00:60""#,
+      ),
+      (
+        NaiveDate::from_ymd_opt(-1, 12, 31).and_then(|day| day.and_hms_nano_opt(23, 59, 59, 7)),
+        r#""-0001-12-31T23:59:59.000000007""#,
+      ),
+      (Some(NaiveDateTime::MIN), r#""-262143-01-01T00:00:00""#),
+      (
+        NaiveDate::MAX.and_hms_nano_opt(23, 59, 59, 1_999_999_999),
+        r#""+262142-12-31T23:59:60.999999999""#,
+      ),
+    ]
   }
 
   #[test]
-  fn test_serde_deserialize() {
-    let from_str = serde_json::from_str::<NaiveDateTime>;
+  fn test_serde_serialize() -> Result<(), CalendarEncodingFailure<NaiveDateTime>> {
+    check_calendar_encoding(canonical_readings()).map(drop)
+  }
 
-    assert_eq!(
-      from_str(r#""2016-07-08T09:10:48.090""#).ok(),
-      Some(
-        NaiveDate::from_ymd_opt(2016, 7, 8)
-          .unwrap()
-          .and_hms_milli_opt(9, 10, 48, 90)
-          .unwrap()
-      )
-    );
-    assert_eq!(
-      from_str(r#""2016-7-8T9:10:48.09""#).ok(),
-      Some(
-        NaiveDate::from_ymd_opt(2016, 7, 8)
-          .unwrap()
-          .and_hms_milli_opt(9, 10, 48, 90)
-          .unwrap()
-      )
-    );
-    assert_eq!(
-      from_str(r#""2014-07-24T12:34:06""#).ok(),
-      Some(NaiveDate::from_ymd_opt(2014, 7, 24).unwrap().and_hms_opt(12, 34, 6).unwrap())
-    );
-    assert_eq!(
-      from_str(r#""0000-01-01T00:00:60""#).ok(),
-      Some(
-        NaiveDate::from_ymd_opt(0, 1, 1)
-          .unwrap()
-          .and_hms_milli_opt(0, 0, 59, 1_000)
-          .unwrap()
-      )
-    );
-    assert_eq!(
-      from_str(r#""0-1-1T0:0:60""#).ok(),
-      Some(
-        NaiveDate::from_ymd_opt(0, 1, 1)
-          .unwrap()
-          .and_hms_milli_opt(0, 0, 59, 1_000)
-          .unwrap()
-      )
-    );
-    assert_eq!(
-      from_str(r#""-0001-12-31T23:59:59.000000007""#).ok(),
-      Some(
-        NaiveDate::from_ymd_opt(-1, 12, 31)
-          .unwrap()
-          .and_hms_nano_opt(23, 59, 59, 7)
-          .unwrap()
-      )
-    );
-    assert_eq!(
-      from_str(r#""-262143-01-01T00:00:00""#).ok(),
-      Some(NaiveDate::MIN.and_hms_opt(0, 0, 0).unwrap())
-    );
-    assert_eq!(
-      from_str(r#""+262142-12-31T23:59:60.999999999""#).ok(),
-      Some(NaiveDate::MAX.and_hms_nano_opt(23, 59, 59, 1_999_999_999).unwrap())
-    );
-    assert_eq!(
-      from_str(r#""+262142-12-31T23:59:60.9999999999997""#).ok(), // excess digits are ignored
-      Some(NaiveDate::MAX.and_hms_nano_opt(23, 59, 59, 1_999_999_999).unwrap())
-    );
-
-    // bad formats
-    assert!(from_str(r#""""#).is_err());
-    assert!(from_str(r#""2016-07-08""#).is_err());
-    assert!(from_str(r#""09:10:48.090""#).is_err());
-    assert!(from_str(r#""20160708T091048.090""#).is_err());
-    assert!(from_str(r#""2000-00-00T00:00:00""#).is_err());
-    assert!(from_str(r#""2000-02-30T00:00:00""#).is_err());
-    assert!(from_str(r#""2001-02-29T00:00:00""#).is_err());
-    assert!(from_str(r#""2002-02-28T24:00:00""#).is_err());
-    assert!(from_str(r#""2002-02-28T23:60:00""#).is_err());
-    assert!(from_str(r#""2002-02-28T23:59:61""#).is_err());
-    assert!(from_str(r#""2016-07-08T09:10:48,090""#).is_err());
-    assert!(from_str(r#""2016-07-08 09:10:48.090""#).is_err());
-    assert!(from_str(r#""2016-007-08T09:10:48.090""#).is_err());
-    assert!(from_str(r#""yyyy-mm-ddThh:mm:ss.fffffffff""#).is_err());
-    assert!(from_str(r#"20160708000000"#).is_err());
-    assert!(from_str(r#"{}"#).is_err());
-    // pre-0.3.0 rustc-serialize format is now invalid
-    assert!(from_str(r#"{"date":{"ymdf":20},"time":{"secs":0,"frac":0}}"#).is_err());
-    assert!(from_str(r#"null"#).is_err());
+  #[test]
+  fn test_serde_deserialize() -> Result<(), CalendarDecodingFailure<NaiveDateTime>> {
+    let accepted = canonical_readings()
+      .map(|(expected, input)| (input, expected))
+      .into_iter()
+      .chain([
+        (
+          r#""2016-7-8T9:10:48.09""#,
+          NaiveDate::from_ymd_opt(2016, 7, 8).and_then(|day| day.and_hms_milli_opt(9, 10, 48, 90)),
+        ),
+        (
+          r#""0-1-1T0:0:60""#,
+          NaiveDate::from_ymd_opt(0, 1, 1).and_then(|day| day.and_hms_milli_opt(0, 0, 59, 1000)),
+        ),
+        (
+          r#""+262142-12-31T23:59:60.9999999999997""#,
+          NaiveDate::MAX.and_hms_nano_opt(23, 59, 59, 1_999_999_999),
+        ),
+      ]);
+    let rejected = [
+      r#""""#,
+      r#""2016-07-08""#,
+      r#""09:10:48.090""#,
+      r#""20160708T091048.090""#,
+      r#""2000-00-00T00:00:00""#,
+      r#""2000-02-30T00:00:00""#,
+      r#""2001-02-29T00:00:00""#,
+      r#""2002-02-28T24:00:00""#,
+      r#""2002-02-28T23:60:00""#,
+      r#""2002-02-28T23:59:61""#,
+      r#""2016-07-08T09:10:48,090""#,
+      r#""2016-07-08 09:10:48.090""#,
+      r#""2016-007-08T09:10:48.090""#,
+      r#""yyyy-mm-ddThh:mm:ss.fffffffff""#,
+      "20160708000000",
+      "{}",
+      r#"{"date":{"ymdf":20},"time":{"secs":0,"frac":0}}"#,
+      "null",
+    ]
+    .map(|input| (input, Category::Data));
+    check_calendar_decoding(accepted, rejected).map(drop)
   }
 
   // Bincode is relevant to test separately from JSON because
   // it is not self-describing.
   #[test]
-  fn test_serde_bincode() {
-    let dt = NaiveDate::from_ymd_opt(2016, 7, 8)
-      .unwrap()
-      .and_hms_milli_opt(9, 10, 48, 90)
-      .unwrap();
-    let encoded = serialize(&dt).unwrap();
-    let decoded: NaiveDateTime = deserialize(&encoded).unwrap();
-    assert_eq!(dt, decoded);
+  fn test_serde_bincode() -> crate::PredicateTest<BinaryReading<NaiveDateTime>> {
+    let sample = NaiveDate::from_ymd_opt(2016, 7, 8).and_then(|day| day.and_hms_milli_opt(9, 10, 48, 90));
+    check_binary(sample, PartialEq::eq).map(drop)
   }
 
   #[test]
-  fn test_serde_bincode_optional() {
-    #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
-    struct Test {
-      one: Option<i64>,
-      #[serde(with = "ts_nanoseconds_option")]
-      two: Option<DateTime<Utc>>,
-    }
+  fn naive_timestamp_adapters_floor_negative_fractions() -> crate::PredicateTest<Vec<TimestampWire<NaiveDateTime>>> {
+    let codecs: [FractionalTimestampCodec<NaiveDateTime>; 4] = [
+      ("naive seconds", 1_000_000_000, (ts_seconds::serialize, ts_seconds::deserialize)),
+      (
+        "naive milliseconds",
+        1_000_000,
+        (ts_milliseconds::serialize, ts_milliseconds::deserialize),
+      ),
+      (
+        "naive microseconds",
+        1_000,
+        (ts_microseconds::serialize, ts_microseconds::deserialize),
+      ),
+      ("naive nanoseconds", 1, (ts_nanoseconds::serialize, ts_nanoseconds::deserialize)),
+    ];
+    check_negative_timestamp_fractions(codecs, |nanos| DateTime::from_timestamp_nanos(nanos).naive_utc()).map(drop)
+  }
 
-    let expected = Test {
-      one: Some(1),
-      two: Some(Utc.with_ymd_and_hms(1970, 1, 1, 0, 1, 1).unwrap()),
-    };
-    let bytes: Vec<u8> = serialize(&expected).unwrap();
-    let actual = deserialize::<Test>(&(bytes)).unwrap();
+  #[test]
+  fn optional_naive_timestamp_adapters_distinguish_zero_and_null() -> crate::PredicateTest<Vec<TimestampWire<Option<NaiveDateTime>>>> {
+    use super::ts_nanoseconds_option as naive_nanoseconds_option;
+    let codecs: [OptionalTimestampCodec<NaiveDateTime>; 4] = [
+      (
+        "optional naive seconds",
+        (ts_seconds_option::serialize, ts_seconds_option::deserialize),
+      ),
+      (
+        "optional naive milliseconds",
+        (ts_milliseconds_option::serialize, ts_milliseconds_option::deserialize),
+      ),
+      (
+        "optional naive microseconds",
+        (ts_microseconds_option::serialize, ts_microseconds_option::deserialize),
+      ),
+      (
+        "optional naive nanoseconds",
+        (naive_nanoseconds_option::serialize, naive_nanoseconds_option::deserialize),
+      ),
+    ];
+    check_optional_timestamps(codecs, DateTime::UNIX_EPOCH.naive_utc()).map(drop)
+  }
 
-    assert_eq!(expected, actual);
+  /// Consecutive optional fields in a binary stream, with a nanosecond timestamp adapter.
+  #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+  struct OptionalFields {
+    /// A field preceding the timestamp in the binary record.
+    sequence:  Option<i64>,
+    /// Signed nanoseconds since the Unix epoch, or an absent timestamp.
+    #[serde(with = "ts_nanoseconds_option")]
+    timestamp: Option<DateTime<Utc>>,
+  }
+
+  #[test]
+  fn test_serde_bincode_optional() -> crate::PredicateTest<BinaryReading<OptionalFields>> {
+    [(Some(1), Some(61_000_000_000)), (Some(1), None), (None, Some(-1)), (None, None)]
+      .into_iter()
+      .map(|(sequence, nanos)| {
+        check_binary(
+          Some(OptionalFields {
+            sequence,
+            timestamp: nanos.map(DateTime::from_timestamp_nanos),
+          }),
+          PartialEq::eq,
+        )
+      })
+      .collect::<Result<Vec<_>, _>>()
+      .map(drop)
   }
 }
