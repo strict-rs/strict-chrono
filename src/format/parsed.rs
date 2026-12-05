@@ -4,21 +4,25 @@
 //! A collection of parsed date and time items.
 //! They can be constructed incrementally while being checked for consistency.
 
+use core::num::TryFromIntError;
+use core::ops::RangeInclusive;
+
 use super::IMPOSSIBLE;
 use super::NOT_ENOUGH;
 use super::OUT_OF_RANGE;
 use super::ParseResult;
+use super::ZonedParseError;
 use crate::DateTime;
-use crate::Datelike;
+use crate::Datelike as _;
 use crate::TimeDelta;
-use crate::Timelike;
+use crate::Timelike as _;
 use crate::Weekday;
 use crate::naive::NaiveDate;
 use crate::naive::NaiveDateTime;
 use crate::naive::NaiveTime;
 use crate::offset::FixedOffset;
 use crate::offset::MappedLocalTime;
-use crate::offset::Offset;
+use crate::offset::Offset as _;
 use crate::offset::TimeZone;
 
 /// A type to hold parsed fields of date and time that can check all fields are consistent.
@@ -70,40 +74,43 @@ use crate::offset::TimeZone;
 /// Let's see how `Parsed` correctly detects the second RFC 2822 string from before is inconsistent.
 ///
 /// ```
-/// # #[cfg(feature = "alloc")] {
+/// # #[cfg(feature = "alloc")]
+/// # fn main() -> impl std::process::Termination {
+/// use chrono::ParseError;
 /// use chrono::Weekday;
 /// use chrono::format::ParseErrorKind;
 /// use chrono::format::Parsed;
 ///
-/// let mut parsed = Parsed::new();
-/// parsed.set_weekday(Weekday::Wed)?;
-/// parsed.set_day(31)?;
-/// parsed.set_month(12)?;
-/// parsed.set_year(2014)?;
-/// parsed.set_hour(4)?;
-/// parsed.set_minute(26)?;
-/// parsed.set_second(40)?;
-/// parsed.set_offset(0)?;
-/// let dt = parsed.to_datetime()?;
-/// assert_eq!(dt.to_rfc2822(), "Wed, 31 Dec 2014 04:26:40 +0000");
+/// let readings = (|| {
+///   let mut parsed = Parsed::new();
+///   parsed.set_day(31)?;
+///   parsed.set_month(12)?;
+///   parsed.set_year(2014)?;
+///   parsed.set_hour(4)?;
+///   parsed.set_minute(26)?;
+///   parsed.set_second(40)?;
+///   parsed.set_offset(0)?;
 ///
-/// let mut parsed = Parsed::new();
-/// parsed.set_weekday(Weekday::Thu)?; // changed to the wrong day
-/// parsed.set_day(31)?;
-/// parsed.set_month(12)?;
-/// parsed.set_year(2014)?;
-/// parsed.set_hour(4)?;
-/// parsed.set_minute(26)?;
-/// parsed.set_second(40)?;
-/// parsed.set_offset(0)?;
-/// let result = parsed.to_datetime();
-///
-/// assert!(result.is_err());
-/// if let Err(error) = result {
-///   assert_eq!(error.kind(), ParseErrorKind::Impossible);
-/// }
+///   let mut consistent = parsed;
+///   consistent.set_weekday(Weekday::Wed)?;
+///   let rendered = consistent.resolve_datetime()?.to_rfc2822();
+///   parsed.set_weekday(Weekday::Thu)?;
+///   Ok::<_, ParseError>((rendered, parsed.resolve_datetime()))
+/// })();
+/// strict_test_support::ensure_that(
+///   readings,
+///   "the weekday must match the calendar date",
+///   |result| {
+///     result.as_ref().is_ok_and(|(rendered, invalid)| {
+///       rendered.as_deref() == Ok("Wed, 31 Dec 2014 04:26:40 +0000")
+///         && invalid.as_ref().is_err_and(|error| error.kind() == ParseErrorKind::Impossible)
+///     })
+///   },
+/// )
+/// .map(drop)
 /// # }
-/// # Ok::<(), chrono::ParseError>(())
+/// # #[cfg(not(feature = "alloc"))]
+/// # fn main() {}
 /// ```
 ///
 /// The same using chrono's built-in parser for RFC 2822 (the [RFC2822 formatting item]) and
@@ -113,44 +120,46 @@ use crate::offset::TimeZone;
 /// [`format::parse()`]: crate::format::parse()
 ///
 /// ```
-/// # #[cfg(feature = "alloc")] {
+/// # #[cfg(feature = "alloc")]
+/// # fn main() -> impl std::process::Termination {
+/// use chrono::ParseError;
 /// use chrono::Weekday;
 /// use chrono::format::Fixed;
 /// use chrono::format::Item;
+/// use chrono::format::ParseErrorKind;
 /// use chrono::format::Parsed;
 /// use chrono::format::parse;
 ///
 /// let rfc_2822 = [Item::Fixed(Fixed::RFC2822)];
-///
-/// let mut parsed = Parsed::new();
-/// parse(
-///   &mut parsed,
-///   "Wed, 31 Dec 2014 04:26:40 +0000",
-///   rfc_2822.iter(),
-/// )?;
-/// let dt = parsed.to_datetime()?;
-///
-/// assert_eq!(dt.to_rfc2822(), "Wed, 31 Dec 2014 04:26:40 +0000");
-///
-/// let mut parsed = Parsed::new();
-/// parse(
-///   &mut parsed,
-///   "Thu, 31 Dec 2014 04:26:40 +0000",
-///   rfc_2822.iter(),
-/// )?;
-/// let result = parsed.to_datetime();
-///
-/// assert!(result.is_err());
-/// if result.is_err() {
-///   // What is the weekday?
-///   assert_eq!(parsed.weekday(), Some(Weekday::Thu));
-/// }
+/// let parse_fields = |text| {
+///   let mut parsed = Parsed::new();
+///   parse(&mut parsed, text, rfc_2822.iter())?;
+///   Ok::<_, ParseError>(parsed)
+/// };
+/// let valid_text = "Wed, 31 Dec 2014 04:26:40 +0000";
+/// let rendered = parse_fields(valid_text)
+///   .and_then(|fields| fields.resolve_datetime())
+///   .map(|instant| instant.to_rfc2822());
+/// let rejected = parse_fields("Thu, 31 Dec 2014 04:26:40 +0000")
+///   .map(|fields| (fields.weekday(), fields.resolve_datetime()));
+/// strict_test_support::ensure_that(
+///   (rendered, rejected),
+///   "parsing preserves the weekday field when resolution fails",
+///   |(rendered, rejected)| {
+///     rendered.as_ref().is_ok_and(|text| text.as_deref() == Ok(valid_text))
+///       && rejected.as_ref().is_ok_and(|(day, result)| {
+///         day == &Some(Weekday::Thu)
+///           && result.as_ref().is_err_and(|error| error.kind() == ParseErrorKind::Impossible)
+///       })
+///   },
+/// )
+/// .map(drop)
 /// # }
-/// # Ok::<(), chrono::ParseError>(())
+/// # #[cfg(not(feature = "alloc"))]
+/// # fn main() {}
 /// ```
-#[allow(clippy::manual_non_exhaustive)]
-#[derive(Clone, PartialEq, Eq, Debug, Default, Hash)]
-#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+#[non_exhaustive]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub struct Parsed {
   #[doc(hidden)]
   pub year:            Option<i32>,
@@ -194,28 +203,132 @@ pub struct Parsed {
   pub timestamp:       Option<i64>,
   #[doc(hidden)]
   pub offset:          Option<i32>,
-  #[doc(hidden)]
-  _dummy:              (),
 }
+
+#[cfg(feature = "defmt")]
+crate::defmt_fields!(
+  Parsed,
+  "Parsed {{ year: {:?}, year_div_100: {:?}, year_mod_100: {:?}, isoyear: {:?}, isoyear_div_100: {:?}, isoyear_mod_100: {:?}, quarter: \
+   {:?}, month: {:?}, week_from_sun: {:?}, week_from_mon: {:?}, isoweek: {:?}, weekday: {:?}, ordinal: {:?}, day: {:?}, hour_div_12: \
+   {:?}, hour_mod_12: {:?}, minute: {:?}, second: {:?}, nanosecond: {:?}, timestamp: {:?}, offset: {:?} }}",
+  year,
+  year_div_100,
+  year_mod_100,
+  isoyear,
+  isoyear_div_100,
+  isoyear_mod_100,
+  quarter,
+  month,
+  week_from_sun,
+  week_from_mon,
+  isoweek,
+  weekday,
+  ordinal,
+  day,
+  hour_div_12,
+  hour_mod_12,
+  minute,
+  second,
+  nanosecond,
+  timestamp,
+  offset,
+);
+
+/// Parser operation that records one integer calendar component.
+pub(super) type NumericSetter = fn(&mut Parsed, i64) -> ParseResult<()>;
 
 /// Checks if `old` is either empty or has the same value as `new` (i.e. "consistent"),
 /// and if it is empty, set `old` to `new` as well.
 #[inline]
-fn set_if_consistent<T: PartialEq>(old: &mut Option<T>, new: T) -> ParseResult<()> {
-  match old {
-    Some(old) if *old != new => Err(IMPOSSIBLE),
-    _ => {
-      *old = Some(new);
-      Ok(())
+fn set_if_consistent<Field: PartialEq>(slot: &mut Option<Field>, incoming: Field) -> ParseResult<()> {
+  if slot.as_ref().is_some_and(|stored| *stored != incoming) {
+    return Err(IMPOSSIBLE);
+  }
+  *slot = Some(incoming);
+  Ok(())
+}
+
+/// Check both the calendar component's valid range and the storage integer's range.
+fn bounded<Field: TryFrom<i64, Error = TryFromIntError>>(input: i64, bounds: RangeInclusive<i64>) -> ParseResult<Field> {
+  if !bounds.contains(&input) {
+    return Err(OUT_OF_RANGE);
+  }
+  Field::try_from(input).map_err(super::ParseError::from)
+}
+
+/// Record a numeric component only after validating its value and checking any earlier reading.
+fn set_bounded<Field: TryFrom<i64, Error = TryFromIntError> + PartialEq>(
+  slot: &mut Option<Field>,
+  input: i64,
+  bounds: RangeInclusive<i64>,
+) -> ParseResult<()> {
+  set_if_consistent(slot, bounded(input, bounds)?)
+}
+
+/// Check supplied century components against a complete year. Component-only notation is unsigned.
+fn year_parts_match(year: i32, century: Option<i32>, within_century: Option<i32>) -> bool {
+  if year.is_negative() {
+    return century.is_none() && within_century.is_none();
+  }
+  century.is_none_or(|given| given == year.div_euclid(100)) && within_century.is_none_or(|given| given == year.rem_euclid(100))
+}
+
+/// Resolve a Gregorian or ISO year before selecting a calendar representation.
+fn resolve_year(full: Option<i32>, century: Option<i32>, within_century: Option<i32>) -> ParseResult<Option<i32>> {
+  match (full, century, within_century) {
+    // A supplied full year without century fields needs no decomposition, including BCE years.
+    (year, None, None) => Ok(year),
+    (Some(year), hundreds, low @ (Some(0..=99) | None)) => year_parts_match(year, hundreds, low).then_some(Some(year)).ok_or(IMPOSSIBLE),
+    (None, Some(hundreds), Some(low @ 0..=99)) => {
+      if hundreds.is_negative() {
+        return Err(IMPOSSIBLE);
+      }
+      hundreds
+        .checked_mul(100)
+        .and_then(|base| base.checked_add(low))
+        .map(Some)
+        .ok_or(OUT_OF_RANGE)
     }
+    // Preserve strptime's two-digit window: 00–69 denote 2000–2069 and 70–99 denote 1970–1999.
+    (None, None, Some(low @ 0..=99)) => Ok(Some(low.saturating_add(if low < 70 { 2000 } else { 1900 }))),
+    (None, Some(_), None) => Err(NOT_ENOUGH),
+    (_, _, Some(_)) => Err(OUT_OF_RANGE),
+  }
+}
+
+impl Default for Parsed {
+  fn default() -> Self {
+    Self::new()
   }
 }
 
 impl Parsed {
   /// Returns the initial value of parsed parts.
   #[must_use]
-  pub fn new() -> Parsed {
-    Parsed::default()
+  pub const fn new() -> Self {
+    Self {
+      year:            None,
+      year_div_100:    None,
+      year_mod_100:    None,
+      isoyear:         None,
+      isoyear_div_100: None,
+      isoyear_mod_100: None,
+      quarter:         None,
+      month:           None,
+      week_from_sun:   None,
+      week_from_mon:   None,
+      isoweek:         None,
+      weekday:         None,
+      ordinal:         None,
+      day:             None,
+      hour_div_12:     None,
+      hour_mod_12:     None,
+      minute:          None,
+      second:          None,
+      nanosecond:      None,
+      timestamp:       None,
+      offset:          None,
+    }
   }
 
   /// Set the [`year`](Parsed::year) field to the given value.
@@ -229,8 +342,12 @@ impl Parsed {
   ///
   /// Returns `IMPOSSIBLE` if this field was already set to a different value.
   #[inline]
-  pub fn set_year(&mut self, value: i64) -> ParseResult<()> {
-    set_if_consistent(&mut self.year, i32::try_from(value).map_err(|_| OUT_OF_RANGE)?)
+  #[allow(
+    clippy::single_call_fn,
+    reason = "keeps signed year validation distinct from the nonnegative century and two-digit year fields"
+  )]
+  pub fn set_year(&mut self, year: i64) -> ParseResult<()> {
+    set_if_consistent(&mut self.year, i32::try_from(year)?)
   }
 
   /// Set the [`year_div_100`](Parsed::year_div_100) field to the given value.
@@ -241,11 +358,12 @@ impl Parsed {
   ///
   /// Returns `IMPOSSIBLE` if this field was already set to a different value.
   #[inline]
-  pub fn set_year_div_100(&mut self, value: i64) -> ParseResult<()> {
-    if !(0..=i32::MAX as i64).contains(&value) {
-      return Err(OUT_OF_RANGE);
-    }
-    set_if_consistent(&mut self.year_div_100, value as i32)
+  #[allow(
+    clippy::single_call_fn,
+    reason = "exposes validated century input for custom calendar-date parsers"
+  )]
+  pub fn set_year_div_100(&mut self, century: i64) -> ParseResult<()> {
+    set_bounded(&mut self.year_div_100, century, 0..=i64::from(i32::MAX))
   }
 
   /// Set the [`year_mod_100`](Parsed::year_mod_100) field to the given value.
@@ -263,11 +381,12 @@ impl Parsed {
   ///
   /// Returns `IMPOSSIBLE` if this field was already set to a different value.
   #[inline]
-  pub fn set_year_mod_100(&mut self, value: i64) -> ParseResult<()> {
-    if !(0..100).contains(&value) {
-      return Err(OUT_OF_RANGE);
-    }
-    set_if_consistent(&mut self.year_mod_100, value as i32)
+  #[allow(
+    clippy::single_call_fn,
+    reason = "exposes the two-digit calendar year separately from the century inference during resolution"
+  )]
+  pub fn set_year_mod_100(&mut self, year_in_century: i64) -> ParseResult<()> {
+    set_bounded(&mut self.year_mod_100, year_in_century, 0..=99)
   }
 
   /// Set the [`isoyear`](Parsed::isoyear) field, that is part of an [ISO 8601 week date], to the
@@ -284,26 +403,32 @@ impl Parsed {
   ///
   /// Returns `IMPOSSIBLE` if this field was already set to a different value.
   #[inline]
-  pub fn set_isoyear(&mut self, value: i64) -> ParseResult<()> {
-    set_if_consistent(&mut self.isoyear, i32::try_from(value).map_err(|_| OUT_OF_RANGE)?)
+  #[allow(
+    clippy::single_call_fn,
+    reason = "keeps signed ISO week year input distinct from the Gregorian calendar year"
+  )]
+  pub fn set_isoyear(&mut self, year: i64) -> ParseResult<()> {
+    set_if_consistent(&mut self.isoyear, i32::try_from(year)?)
   }
 
-  /// Set the [`isoyear_div_100`](Parsed::isoyear_div_100) field, that is part of an
-  /// [ISO 8601 week date], to the given value.
+  /// Set the century of the [ISO 8601 week-numbering year](crate::NaiveDate#week-date).
   ///
-  /// [ISO 8601 week date]: crate::NaiveDate#week-date
+  /// This field combines with [`Parsed::isoyear_mod_100`] to resolve the ISO year. The ISO year
+  /// can differ from the Gregorian year near New Year's Day, so [`Self::set_year_div_100`]
+  /// sets the Gregorian century separately.
   ///
   /// # Errors
   ///
-  /// Returns `OUT_OF_RANGE` if `value` is negative or if it is greater than `i32::MAX`.
+  /// Returns `OUT_OF_RANGE` for a negative century or a century greater than `i32::MAX`.
   ///
-  /// Returns `IMPOSSIBLE` if this field was already set to a different value.
+  /// Returns `IMPOSSIBLE` if a different ISO century was already recorded.
   #[inline]
-  pub fn set_isoyear_div_100(&mut self, value: i64) -> ParseResult<()> {
-    if !(0..=i32::MAX as i64).contains(&value) {
-      return Err(OUT_OF_RANGE);
-    }
-    set_if_consistent(&mut self.isoyear_div_100, value as i32)
+  #[allow(
+    clippy::single_call_fn,
+    reason = "exposes the ISO week-year century as a separate validated input"
+  )]
+  pub fn set_isoyear_div_100(&mut self, century: i64) -> ParseResult<()> {
+    set_bounded(&mut self.isoyear_div_100, century, 0..=i64::from(i32::MAX))
   }
 
   /// Set the [`isoyear_mod_100`](Parsed::isoyear_mod_100) field, that is part of an
@@ -324,11 +449,12 @@ impl Parsed {
   ///
   /// Returns `IMPOSSIBLE` if this field was already set to a different value.
   #[inline]
-  pub fn set_isoyear_mod_100(&mut self, value: i64) -> ParseResult<()> {
-    if !(0..100).contains(&value) {
-      return Err(OUT_OF_RANGE);
-    }
-    set_if_consistent(&mut self.isoyear_mod_100, value as i32)
+  #[allow(
+    clippy::single_call_fn,
+    reason = "exposes the two-digit ISO week year without conflating it with the Gregorian year"
+  )]
+  pub fn set_isoyear_mod_100(&mut self, year_in_century: i64) -> ParseResult<()> {
+    set_bounded(&mut self.isoyear_mod_100, year_in_century, 0..=99)
   }
 
   /// Set the [`quarter`](Parsed::quarter) field to the given value.
@@ -341,11 +467,12 @@ impl Parsed {
   ///
   /// Returns `IMPOSSIBLE` if this field was already set to a different value.
   #[inline]
-  pub fn set_quarter(&mut self, value: i64) -> ParseResult<()> {
-    if !(1..=4).contains(&value) {
-      return Err(OUT_OF_RANGE);
-    }
-    set_if_consistent(&mut self.quarter, value as u32)
+  #[allow(
+    clippy::single_call_fn,
+    reason = "provides a public quarter consistency constraint independently of month inference"
+  )]
+  pub fn set_quarter(&mut self, quarter: i64) -> ParseResult<()> {
+    set_bounded(&mut self.quarter, quarter, 1..=4)
   }
 
   /// Set the [`month`](Parsed::month) field to the given value.
@@ -356,11 +483,12 @@ impl Parsed {
   ///
   /// Returns `IMPOSSIBLE` if this field was already set to a different value.
   #[inline]
-  pub fn set_month(&mut self, value: i64) -> ParseResult<()> {
-    if !(1..=12).contains(&value) {
-      return Err(OUT_OF_RANGE);
-    }
-    set_if_consistent(&mut self.month, value as u32)
+  #[allow(
+    clippy::single_call_fn,
+    reason = "centralizes month bounds and conflicting repeated fields for numeric and named-month parsers"
+  )]
+  pub fn set_month(&mut self, month: i64) -> ParseResult<()> {
+    set_bounded(&mut self.month, month, 1..=12)
   }
 
   /// Set the [`week_from_sun`](Parsed::week_from_sun) week number field to the given value.
@@ -373,11 +501,12 @@ impl Parsed {
   ///
   /// Returns `IMPOSSIBLE` if this field was already set to a different value.
   #[inline]
-  pub fn set_week_from_sun(&mut self, value: i64) -> ParseResult<()> {
-    if !(0..=53).contains(&value) {
-      return Err(OUT_OF_RANGE);
-    }
-    set_if_consistent(&mut self.week_from_sun, value as u32)
+  #[allow(
+    clippy::single_call_fn,
+    reason = "preserves Sunday-based week numbering including week zero for custom input formats"
+  )]
+  pub fn set_week_from_sun(&mut self, week: i64) -> ParseResult<()> {
+    set_bounded(&mut self.week_from_sun, week, 0..=53)
   }
 
   /// Set the [`week_from_mon`](Parsed::week_from_mon) week number field to the given value.
@@ -391,11 +520,12 @@ impl Parsed {
   ///
   /// Returns `IMPOSSIBLE` if this field was already set to a different value.
   #[inline]
-  pub fn set_week_from_mon(&mut self, value: i64) -> ParseResult<()> {
-    if !(0..=53).contains(&value) {
-      return Err(OUT_OF_RANGE);
-    }
-    set_if_consistent(&mut self.week_from_mon, value as u32)
+  #[allow(
+    clippy::single_call_fn,
+    reason = "preserves Monday-based week numbering including week zero, distinct from ISO weeks"
+  )]
+  pub fn set_week_from_mon(&mut self, week: i64) -> ParseResult<()> {
+    set_bounded(&mut self.week_from_mon, week, 0..=53)
   }
 
   /// Set the [`isoweek`](Parsed::isoweek) field for an [ISO 8601 week date] to the given value.
@@ -408,11 +538,12 @@ impl Parsed {
   ///
   /// Returns `IMPOSSIBLE` if this field was already set to a different value.
   #[inline]
-  pub fn set_isoweek(&mut self, value: i64) -> ParseResult<()> {
-    if !(1..=53).contains(&value) {
-      return Err(OUT_OF_RANGE);
-    }
-    set_if_consistent(&mut self.isoweek, value as u32)
+  #[allow(
+    clippy::single_call_fn,
+    reason = "validates the ISO week field before resolving it with its year and weekday"
+  )]
+  pub fn set_isoweek(&mut self, week: i64) -> ParseResult<()> {
+    set_bounded(&mut self.isoweek, week, 1..=53)
   }
 
   /// Set the [`weekday`](Parsed::weekday) field to the given value.
@@ -421,8 +552,8 @@ impl Parsed {
   ///
   /// Returns `IMPOSSIBLE` if this field was already set to a different value.
   #[inline]
-  pub fn set_weekday(&mut self, value: Weekday) -> ParseResult<()> {
-    set_if_consistent(&mut self.weekday, value)
+  pub fn set_weekday(&mut self, weekday: Weekday) -> ParseResult<()> {
+    set_if_consistent(&mut self.weekday, weekday)
   }
 
   /// Set the [`ordinal`](Parsed::ordinal) (day of the year) field to the given value.
@@ -433,11 +564,12 @@ impl Parsed {
   ///
   /// Returns `IMPOSSIBLE` if this field was already set to a different value.
   #[inline]
-  pub fn set_ordinal(&mut self, value: i64) -> ParseResult<()> {
-    if !(1..=366).contains(&value) {
-      return Err(OUT_OF_RANGE);
-    }
-    set_if_consistent(&mut self.ordinal, value as u32)
+  #[allow(
+    clippy::single_call_fn,
+    reason = "validates the year-independent ordinal range before resolution knows whether the year is leap"
+  )]
+  pub fn set_ordinal(&mut self, ordinal: i64) -> ParseResult<()> {
+    set_bounded(&mut self.ordinal, ordinal, 1..=366)
   }
 
   /// Set the [`day`](Parsed::day) of the month field to the given value.
@@ -448,11 +580,12 @@ impl Parsed {
   ///
   /// Returns `IMPOSSIBLE` if this field was already set to a different value.
   #[inline]
-  pub fn set_day(&mut self, value: i64) -> ParseResult<()> {
-    if !(1..=31).contains(&value) {
-      return Err(OUT_OF_RANGE);
-    }
-    set_if_consistent(&mut self.day, value as u32)
+  #[allow(
+    clippy::single_call_fn,
+    reason = "lets callers accumulate a day of month before its month and year are known"
+  )]
+  pub fn set_day(&mut self, month_day: i64) -> ParseResult<()> {
+    set_bounded(&mut self.day, month_day, 1..=31)
   }
 
   /// Set the [`hour_div_12`](Parsed::hour_div_12) am/pm field to the given value.
@@ -463,8 +596,8 @@ impl Parsed {
   ///
   /// Returns `IMPOSSIBLE` if this field was already set to a different value.
   #[inline]
-  pub fn set_ampm(&mut self, value: bool) -> ParseResult<()> {
-    set_if_consistent(&mut self.hour_div_12, value as u32)
+  pub fn set_ampm(&mut self, afternoon: bool) -> ParseResult<()> {
+    set_if_consistent(&mut self.hour_div_12, u32::from(afternoon))
   }
 
   /// Set the [`hour_mod_12`](Parsed::hour_mod_12) field, for the hour number in 12-hour clocks,
@@ -479,14 +612,13 @@ impl Parsed {
   ///
   /// Returns `IMPOSSIBLE` if this field was already set to a different value.
   #[inline]
-  pub fn set_hour12(&mut self, mut value: i64) -> ParseResult<()> {
-    if !(1..=12).contains(&value) {
-      return Err(OUT_OF_RANGE);
-    }
-    if value == 12 {
-      value = 0
-    }
-    set_if_consistent(&mut self.hour_mod_12, value as u32)
+  #[allow(
+    clippy::single_call_fn,
+    reason = "normalizes 12 to zero within the half-day while preserving separate AM or PM input"
+  )]
+  pub fn set_hour12(&mut self, hour: i64) -> ParseResult<()> {
+    let clock_hour: u32 = bounded(hour, 1..=12)?;
+    set_if_consistent(&mut self.hour_mod_12, clock_hour.rem_euclid(12))
   }
 
   /// Set the [`hour_div_12`](Parsed::hour_div_12) and [`hour_mod_12`](Parsed::hour_mod_12)
@@ -499,14 +631,17 @@ impl Parsed {
   ///
   /// Returns `IMPOSSIBLE` one of the fields was already set to a different value.
   #[inline]
-  pub fn set_hour(&mut self, value: i64) -> ParseResult<()> {
-    let (hour_div_12, hour_mod_12) = match value {
-      hour @ 0..=11 => (0, hour as u32),
-      hour @ 12..=23 => (1, hour as u32 - 12),
-      _ => return Err(OUT_OF_RANGE),
-    };
-    set_if_consistent(&mut self.hour_div_12, hour_div_12)?;
-    set_if_consistent(&mut self.hour_mod_12, hour_mod_12)
+  #[allow(
+    clippy::single_call_fn,
+    reason = "validates and updates both half-day fields together, preserving the parsed state on conflict"
+  )]
+  pub fn set_hour(&mut self, hour: i64) -> ParseResult<()> {
+    let clock_hour: u32 = bounded(hour, 0..=23)?;
+    let mut meridiem = self.hour_div_12;
+    set_if_consistent(&mut meridiem, clock_hour.div_euclid(12))?;
+    set_if_consistent(&mut self.hour_mod_12, clock_hour.rem_euclid(12))?;
+    self.hour_div_12 = meridiem;
+    Ok(())
   }
 
   /// Set the [`minute`](Parsed::minute) field to the given value.
@@ -517,11 +652,12 @@ impl Parsed {
   ///
   /// Returns `IMPOSSIBLE` if this field was already set to a different value.
   #[inline]
-  pub fn set_minute(&mut self, value: i64) -> ParseResult<()> {
-    if !(0..=59).contains(&value) {
-      return Err(OUT_OF_RANGE);
-    }
-    set_if_consistent(&mut self.minute, value as u32)
+  #[allow(
+    clippy::single_call_fn,
+    reason = "provides a checked minute input for custom parsers accumulating partial times"
+  )]
+  pub fn set_minute(&mut self, minute: i64) -> ParseResult<()> {
+    set_bounded(&mut self.minute, minute, 0..=59)
   }
 
   /// Set the [`second`](Parsed::second) field to the given value.
@@ -534,11 +670,12 @@ impl Parsed {
   ///
   /// Returns `IMPOSSIBLE` if this field was already set to a different value.
   #[inline]
-  pub fn set_second(&mut self, value: i64) -> ParseResult<()> {
-    if !(0..=60).contains(&value) {
-      return Err(OUT_OF_RANGE);
-    }
-    set_if_consistent(&mut self.second, value as u32)
+  #[allow(
+    clippy::single_call_fn,
+    reason = "centralizes the leap-second exception while rejecting conflicting second inputs"
+  )]
+  pub fn set_second(&mut self, second: i64) -> ParseResult<()> {
+    set_bounded(&mut self.second, second, 0..=60)
   }
 
   /// Set the [`nanosecond`](Parsed::nanosecond) field to the given value.
@@ -551,11 +688,12 @@ impl Parsed {
   ///
   /// Returns `IMPOSSIBLE` if this field was already set to a different value.
   #[inline]
-  pub fn set_nanosecond(&mut self, value: i64) -> ParseResult<()> {
-    if !(0..=999_999_999).contains(&value) {
-      return Err(OUT_OF_RANGE);
-    }
-    set_if_consistent(&mut self.nanosecond, value as u32)
+  #[allow(
+    clippy::single_call_fn,
+    reason = "shares a consistency check across numeric and fixed or variable fractional-second directives"
+  )]
+  pub fn set_nanosecond(&mut self, nanosecond: i64) -> ParseResult<()> {
+    set_bounded(&mut self.nanosecond, nanosecond, 0..=999_999_999)
   }
 
   /// Set the [`timestamp`](Parsed::timestamp) field to the given value.
@@ -567,8 +705,12 @@ impl Parsed {
   ///
   /// Returns `IMPOSSIBLE` if this field was already set to a different value.
   #[inline]
-  pub fn set_timestamp(&mut self, value: i64) -> ParseResult<()> {
-    set_if_consistent(&mut self.timestamp, value)
+  #[allow(
+    clippy::single_call_fn,
+    reason = "lets external format parsers supply Unix seconds for consistency checks against civil fields"
+  )]
+  pub fn set_timestamp(&mut self, seconds: i64) -> ParseResult<()> {
+    set_if_consistent(&mut self.timestamp, seconds)
   }
 
   /// Set the [`offset`](Parsed::offset) field to the given value.
@@ -581,8 +723,12 @@ impl Parsed {
   ///
   /// Returns `IMPOSSIBLE` if this field was already set to a different value.
   #[inline]
-  pub fn set_offset(&mut self, value: i64) -> ParseResult<()> {
-    set_if_consistent(&mut self.offset, i32::try_from(value).map_err(|_| OUT_OF_RANGE)?)
+  #[allow(
+    clippy::single_call_fn,
+    reason = "centralizes offset-width and consistency checks across the supported offset grammars"
+  )]
+  pub fn set_offset(&mut self, seconds: i64) -> ParseResult<()> {
+    set_if_consistent(&mut self.offset, i32::try_from(seconds)?)
   }
 
   /// Returns a parsed naive date out of given fields.
@@ -608,183 +754,77 @@ impl Parsed {
   ///   - if any of the date fields of `Parsed` are set to a value beyond their acceptable range.
   ///   - if the value would be outside the range of a [`NaiveDate`].
   ///   - if the date does not exist.
-  pub fn to_naive_date(&self) -> ParseResult<NaiveDate> {
-    fn resolve_year(y: Option<i32>, q: Option<i32>, r: Option<i32>) -> ParseResult<Option<i32>> {
-      match (y, q, r) {
-        // if there is no further information, simply return the given full year.
-        // this is a common case, so let's avoid division here.
-        (y, None, None) => Ok(y),
-
-        // if there is a full year *and* also quotient and/or modulo,
-        // check if present quotient and/or modulo is consistent to the full year.
-        // since the presence of those fields means a positive full year,
-        // we should filter a negative full year first.
-        (Some(y), q, r @ Some(0..=99)) | (Some(y), q, r @ None) => {
-          if y < 0 {
-            return Err(IMPOSSIBLE);
-          }
-          let q_ = y / 100;
-          let r_ = y % 100;
-          if q.unwrap_or(q_) == q_ && r.unwrap_or(r_) == r_ {
-            Ok(Some(y))
-          } else {
-            Err(IMPOSSIBLE)
-          }
-        }
-
-        // the full year is missing but we have quotient and modulo.
-        // reconstruct the full year. make sure that the result is always positive.
-        (None, Some(q), Some(r @ 0..=99)) => {
-          if q < 0 {
-            return Err(IMPOSSIBLE);
-          }
-          let y = q.checked_mul(100).and_then(|v| v.checked_add(r));
-          Ok(Some(y.ok_or(OUT_OF_RANGE)?))
-        }
-
-        // we only have modulo. try to interpret a modulo as a conventional two-digit year.
-        // note: we are affected by Rust issue #18060. avoid multiple range patterns.
-        (None, None, Some(r @ 0..=99)) => Ok(Some(r + if r < 70 { 2000 } else { 1900 })),
-
-        // otherwise it is an out-of-bound or insufficient condition.
-        (None, Some(_), None) => Err(NOT_ENOUGH),
-        (_, _, Some(_)) => Err(OUT_OF_RANGE),
-      }
-    }
-
-    let given_year = resolve_year(self.year, self.year_div_100, self.year_mod_100)?;
-    let given_isoyear = resolve_year(self.isoyear, self.isoyear_div_100, self.isoyear_mod_100)?;
-
-    // verify the normal year-month-day date.
-    let verify_ymd = |date: NaiveDate| {
-      let year = date.year();
-      let (year_div_100, year_mod_100) = if year >= 0 {
-        (Some(year / 100), Some(year % 100))
-      } else {
-        (None, None) // they should be empty to be consistent
-      };
-      let month = date.month();
-      let day = date.day();
-      self.year.unwrap_or(year) == year
-        && self.year_div_100.or(year_div_100) == year_div_100
-        && self.year_mod_100.or(year_mod_100) == year_mod_100
-        && self.month.unwrap_or(month) == month
-        && self.day.unwrap_or(day) == day
-    };
-
-    // verify the ISO week date.
-    let verify_isoweekdate = |date: NaiveDate| {
-      let week = date.iso_week();
-      let isoyear = week.year();
-      let isoweek = week.week();
-      let weekday = date.weekday();
-      let (isoyear_div_100, isoyear_mod_100) = if isoyear >= 0 {
-        (Some(isoyear / 100), Some(isoyear % 100))
-      } else {
-        (None, None) // they should be empty to be consistent
-      };
-      self.isoyear.unwrap_or(isoyear) == isoyear
-        && self.isoyear_div_100.or(isoyear_div_100) == isoyear_div_100
-        && self.isoyear_mod_100.or(isoyear_mod_100) == isoyear_mod_100
-        && self.isoweek.unwrap_or(isoweek) == isoweek
-        && self.weekday.unwrap_or(weekday) == weekday
-    };
-
-    // verify the ordinal and other (non-ISO) week dates.
-    let verify_ordinal = |date: NaiveDate| {
-      let ordinal = date.ordinal();
-      let week_from_sun = date.weeks_from(Weekday::Sun);
-      let week_from_mon = date.weeks_from(Weekday::Mon);
-      self.ordinal.unwrap_or(ordinal) == ordinal
-        && self.week_from_sun.map_or(week_from_sun, |v| v as i32) == week_from_sun
-        && self.week_from_mon.map_or(week_from_mon, |v| v as i32) == week_from_mon
-    };
-
-    // test several possibilities.
-    // tries to construct a full `NaiveDate` as much as possible, then verifies that
-    // it is consistent with other given fields.
-    let (verified, parsed_date) = match (given_year, given_isoyear, self) {
+  pub fn resolve_naive_date(&self) -> ParseResult<NaiveDate> {
+    let calendar_year = resolve_year(self.year, self.year_div_100, self.year_mod_100)?;
+    let iso_year = resolve_year(self.isoyear, self.isoyear_div_100, self.isoyear_mod_100)?;
+    // Construct one candidate from the first complete coordinate system. Fields from other
+    // systems are still checked below, so a valid Y-M-D does not override an inconsistent
+    // weekday, ordinal, or ISO week.
+    let candidate = match (calendar_year, iso_year, self) {
       (
         Some(year),
         _,
-        &Parsed {
+        &Self {
           month: Some(month),
           day: Some(day),
           ..
         },
-      ) => {
-        // year, month, day
-        let date = NaiveDate::from_ymd_opt(year, month, day).ok_or(OUT_OF_RANGE)?;
-        (verify_isoweekdate(date) && verify_ordinal(date), date)
-      }
-
+      ) => NaiveDate::from_ymd_opt(year, month, day).ok_or(OUT_OF_RANGE)?,
       (
         Some(year),
         _,
-        &Parsed {
+        &Self {
           ordinal: Some(ordinal), ..
         },
-      ) => {
-        // year, day of the year
-        let date = NaiveDate::from_yo_opt(year, ordinal).ok_or(OUT_OF_RANGE)?;
-        (verify_ymd(date) && verify_isoweekdate(date) && verify_ordinal(date), date)
-      }
-
+      ) => NaiveDate::from_yo_opt(year, ordinal).ok_or(OUT_OF_RANGE)?,
       (
         Some(year),
         _,
-        &Parsed {
+        &Self {
           week_from_sun: Some(week),
           weekday: Some(weekday),
           ..
         },
-      ) => {
-        // year, week (starting at 1st Sunday), day of the week
-        let date = resolve_week_date(year, week, weekday, Weekday::Sun)?;
-        (verify_ymd(date) && verify_isoweekdate(date) && verify_ordinal(date), date)
-      }
-
+      ) => resolve_week_date(year, week, weekday, Weekday::Sun)?,
       (
         Some(year),
         _,
-        &Parsed {
+        &Self {
           week_from_mon: Some(week),
           weekday: Some(weekday),
           ..
         },
-      ) => {
-        // year, week (starting at 1st Monday), day of the week
-        let date = resolve_week_date(year, week, weekday, Weekday::Mon)?;
-        (verify_ymd(date) && verify_isoweekdate(date) && verify_ordinal(date), date)
-      }
-
+      ) => resolve_week_date(year, week, weekday, Weekday::Mon)?,
       (
         _,
-        Some(isoyear),
-        &Parsed {
-          isoweek: Some(isoweek),
+        Some(year),
+        &Self {
+          isoweek: Some(week),
           weekday: Some(weekday),
           ..
         },
-      ) => {
-        // ISO year, week, day of the week
-        let date = NaiveDate::from_isoywd_opt(isoyear, isoweek, weekday);
-        let date = date.ok_or(OUT_OF_RANGE)?;
-        (verify_ymd(date) && verify_ordinal(date), date)
-      }
-
-      (..) => return Err(NOT_ENOUGH),
+      ) => NaiveDate::from_isoywd_opt(year, week, weekday).ok_or(OUT_OF_RANGE)?,
+      _ => return Err(NOT_ENOUGH),
     };
 
-    if !verified {
-      return Err(IMPOSSIBLE);
-    } else if let Some(parsed) = self.quarter {
-      if parsed != parsed_date.quarter() {
-        return Err(IMPOSSIBLE);
-      }
-    }
-
-    Ok(parsed_date)
+    let iso_week = candidate.iso_week();
+    let consistent = self.year.is_none_or(|year| year == candidate.year())
+      && year_parts_match(candidate.year(), self.year_div_100, self.year_mod_100)
+      && self.isoyear.is_none_or(|year| year == iso_week.year())
+      && year_parts_match(iso_week.year(), self.isoyear_div_100, self.isoyear_mod_100)
+      && self.isoweek.is_none_or(|week| week == iso_week.week())
+      && self.month.is_none_or(|month| month == candidate.month())
+      && self.day.is_none_or(|month_day| month_day == candidate.day())
+      && self.quarter.is_none_or(|quarter| quarter == candidate.quarter())
+      && self.weekday.is_none_or(|weekday| weekday == candidate.weekday())
+      && self.ordinal.is_none_or(|ordinal| ordinal == candidate.ordinal())
+      && self
+        .week_from_sun
+        .is_none_or(|week| i64::from(week) == i64::from(candidate.weeks_from(Weekday::Sun)))
+      && self
+        .week_from_mon
+        .is_none_or(|week| i64::from(week) == i64::from(candidate.weeks_from(Weekday::Mon)));
+    consistent.then_some(candidate).ok_or(IMPOSSIBLE)
   }
 
   /// Returns a parsed naive time out of given fields.
@@ -804,39 +844,26 @@ impl Parsed {
   ///   acceptable range.
   /// - `NOT_ENOUGH` if an hour field is missing, if AM/PM is missing in a 12-hour clock, if minutes
   ///   are missing, or if seconds are missing while the nanosecond field is present.
-  pub fn to_naive_time(&self) -> ParseResult<NaiveTime> {
-    let hour_div_12 = match self.hour_div_12 {
-      Some(v @ 0..=1) => v,
-      Some(_) => return Err(OUT_OF_RANGE),
-      None => return Err(NOT_ENOUGH),
+  pub fn resolve_naive_time(&self) -> ParseResult<NaiveTime> {
+    let required = |field: Option<u32>, maximum| {
+      let component = field.ok_or(NOT_ENOUGH)?;
+      (component <= maximum).then_some(component).ok_or(OUT_OF_RANGE)
     };
-    let hour_mod_12 = match self.hour_mod_12 {
-      Some(v @ 0..=11) => v,
-      Some(_) => return Err(OUT_OF_RANGE),
-      None => return Err(NOT_ENOUGH),
-    };
-    let hour = hour_div_12 * 12 + hour_mod_12;
-
-    let minute = match self.minute {
-      Some(v @ 0..=59) => v,
-      Some(_) => return Err(OUT_OF_RANGE),
-      None => return Err(NOT_ENOUGH),
-    };
-
-    // we allow omitting seconds or nanoseconds, but they should be in the range.
-    let (second, mut nano) = match self.second.unwrap_or(0) {
-      v @ 0..=59 => (v, 0),
+    let half_day = required(self.hour_div_12, 1)?;
+    let hour = half_day.saturating_mul(12).saturating_add(required(self.hour_mod_12, 11)?);
+    let minute = required(self.minute, 59)?;
+    let (second, extra_nanos) = match self.second.unwrap_or(0) {
+      clock_second @ 0..=59 => (clock_second, 0_u32),
       60 => (59, 1_000_000_000),
       _ => return Err(OUT_OF_RANGE),
     };
-    nano += match self.nanosecond {
-      Some(v @ 0..=999_999_999) if self.second.is_some() => v,
+    let fraction = match self.nanosecond {
+      Some(nanos @ 0..=999_999_999) if self.second.is_some() => nanos,
       Some(0..=999_999_999) => return Err(NOT_ENOUGH), // second is missing
       Some(_) => return Err(OUT_OF_RANGE),
       None => 0,
     };
-
-    NaiveTime::from_hms_nano_opt(hour, minute, second, nano).ok_or(OUT_OF_RANGE)
+    NaiveTime::from_hms_nano_opt(hour, minute, second, extra_nanos.saturating_add(fraction)).ok_or(OUT_OF_RANGE)
   }
 
   /// Returns a parsed naive date and time out of given fields, except for the offset field.
@@ -858,74 +885,55 @@ impl Parsed {
   ///     range.
   ///   - if the value would be outside the range of a [`NaiveDateTime`].
   ///   - if the date does not exist.
-  pub fn to_naive_datetime_with_offset(&self, offset: i32) -> ParseResult<NaiveDateTime> {
-    let date = self.to_naive_date();
-    let time = self.to_naive_time();
-    if let (Ok(date), Ok(time)) = (date, time) {
-      let datetime = date.and_time(time);
-
-      // verify the timestamp field if any
-      // the following is safe, `timestamp` is very limited in range
-      let timestamp = datetime.and_utc().timestamp() - i64::from(offset);
-      if let Some(given_timestamp) = self.timestamp {
-        // if `datetime` represents a leap second, it might be off by one second.
-        if given_timestamp != timestamp && !(datetime.nanosecond() >= 1_000_000_000 && given_timestamp == timestamp + 1) {
-          return Err(IMPOSSIBLE);
-        }
+  pub fn resolve_naive_datetime_with_offset(&self, offset: i32) -> ParseResult<NaiveDateTime> {
+    match (self.resolve_naive_date(), self.resolve_naive_time(), self.timestamp) {
+      (Ok(day), Ok(clock), _) => {
+        let wall = day.and_time(clock);
+        let seconds = wall.and_utc().timestamp().checked_sub(i64::from(offset)).ok_or(OUT_OF_RANGE)?;
+        self
+          .matches_timestamp(seconds, clock.nanosecond())
+          .then_some(wall)
+          .ok_or(IMPOSSIBLE)
       }
-
-      Ok(datetime)
-    } else if let Some(timestamp) = self.timestamp {
-      use super::ParseError as PE;
-      use super::ParseErrorKind::Impossible;
-      use super::ParseErrorKind::OutOfRange;
-
-      // if date and time is problematic already, there is no point proceeding.
-      // we at least try to give a correct error though.
-      match (date, time) {
-        (Err(PE(OutOfRange)), _) | (_, Err(PE(OutOfRange))) => return Err(OUT_OF_RANGE),
-        (Err(PE(Impossible)), _) | (_, Err(PE(Impossible))) => return Err(IMPOSSIBLE),
-        (..) => {} // one of them is insufficient
-      }
-
-      // reconstruct date and time fields from timestamp
-      let ts = timestamp.checked_add(i64::from(offset)).ok_or(OUT_OF_RANGE)?;
-      let mut datetime = DateTime::from_timestamp_secs(ts).ok_or(OUT_OF_RANGE)?.naive_utc();
-
-      // fill year, ordinal, hour, minute and second fields from timestamp.
-      // if existing fields are consistent, this will allow the full date/time reconstruction.
-      let mut parsed = self.clone();
-      if parsed.second == Some(60) {
-        // `datetime.second()` cannot be 60, so this is the only case for a leap second.
-        match datetime.second() {
-          // it's okay, just do not try to overwrite the existing field.
-          59 => {}
-          // `datetime` is known to be off by one second.
-          0 => {
-            datetime -= TimeDelta::try_seconds(1).unwrap();
-          }
-          // otherwise it is impossible.
-          _ => return Err(IMPOSSIBLE),
-        }
-      // ...and we have the correct candidates for other fields.
-      } else {
-        parsed.set_second(i64::from(datetime.second()))?;
-      }
-      parsed.set_year(i64::from(datetime.year()))?;
-      parsed.set_ordinal(i64::from(datetime.ordinal()))?; // more efficient than ymd
-      parsed.set_hour(i64::from(datetime.hour()))?;
-      parsed.set_minute(i64::from(datetime.minute()))?;
-
-      // validate other fields (e.g. week) and return
-      let date = parsed.to_naive_date()?;
-      let time = parsed.to_naive_time()?;
-      Ok(date.and_time(time))
-    } else {
-      // reproduce the previous error(s)
-      date?;
-      time?;
-      unreachable!()
+      (Err(OUT_OF_RANGE), _, Some(_)) | (_, Err(OUT_OF_RANGE), Some(_)) => Err(OUT_OF_RANGE),
+      (Err(IMPOSSIBLE), _, Some(_)) | (_, Err(IMPOSSIBLE), Some(_)) => Err(IMPOSSIBLE),
+      // The timestamp can supply missing fields. It cannot repair fields already known to
+      // be out of range or inconsistent.
+      (_, _, Some(stamp)) => self.complete_from_timestamp(stamp, offset),
+      (Err(failure), _, None) | (_, Err(failure), None) => Err(failure),
     }
+  }
+
+  /// A Unix timestamp may name a leap second using either of its adjacent non-leap second counts.
+  fn matches_timestamp(&self, seconds: i64, nanosecond: u32) -> bool {
+    self
+      .timestamp
+      .is_none_or(|stamp| stamp == seconds || (nanosecond >= 1_000_000_000 && Some(stamp) == seconds.checked_add(1)))
+  }
+
+  /// Reconstruct missing fields from a Unix timestamp and check the fields already present.
+  fn complete_from_timestamp(&self, stamp: i64, offset: i32) -> ParseResult<NaiveDateTime> {
+    let seconds = stamp.checked_add(i64::from(offset)).ok_or(OUT_OF_RANGE)?;
+    let instant = DateTime::from_timestamp_secs(seconds).ok_or(OUT_OF_RANGE)?.naive_utc();
+    let mut fields = *self;
+    // Unix seconds can identify a leap second by the count of second 59 or of the following
+    // second 00. Use second 59 to fill the wall date and minute, keeping the explicit second 60.
+    let wall = match (fields.second, instant.second()) {
+      (Some(60), 59) => instant,
+      (Some(60), 0) => instant
+        .checked_sub_signed(TimeDelta::nanoseconds(1_000_000_000))
+        .ok_or(OUT_OF_RANGE)?,
+      (Some(60), _) => return Err(IMPOSSIBLE),
+      (_, second) => {
+        fields.set_second(i64::from(second))?;
+        instant
+      }
+    };
+    fields.set_year(i64::from(wall.year()))?;
+    fields.set_ordinal(i64::from(wall.ordinal()))?;
+    fields.set_hour(i64::from(wall.hour()))?;
+    fields.set_minute(i64::from(wall.minute()))?;
+    Ok(fields.resolve_naive_date()?.and_time(fields.resolve_naive_time()?))
   }
 
   /// Returns a parsed fixed time zone offset out of given fields.
@@ -935,7 +943,7 @@ impl Parsed {
   /// This method returns:
   /// - `OUT_OF_RANGE` if the offset is out of range for a `FixedOffset`.
   /// - `NOT_ENOUGH` if the offset field is not set.
-  pub fn to_fixed_offset(&self) -> ParseResult<FixedOffset> {
+  pub fn resolve_fixed_offset(&self) -> ParseResult<FixedOffset> {
     FixedOffset::east_opt(self.offset.ok_or(NOT_ENOUGH)?).ok_or(OUT_OF_RANGE)
   }
 
@@ -956,19 +964,19 @@ impl Parsed {
   ///   - if any of the fields of `Parsed` are set to a value beyond their acceptable range.
   ///   - if the value would be outside the range of a [`NaiveDateTime`] or [`FixedOffset`].
   ///   - if the date does not exist.
-  pub fn to_datetime(&self) -> ParseResult<DateTime<FixedOffset>> {
+  pub fn resolve_datetime(&self) -> ParseResult<DateTime<FixedOffset>> {
     // If there is no explicit offset, consider a timestamp value as indication of a UTC value.
-    let offset = match (self.offset, self.timestamp) {
+    let displacement = match (self.offset, self.timestamp) {
       (Some(off), _) => off,
       (None, Some(_)) => 0, // UNIX timestamp may assume 0 offset
       (None, None) => return Err(NOT_ENOUGH),
     };
-    let datetime = self.to_naive_datetime_with_offset(offset)?;
-    let offset = FixedOffset::east_opt(offset).ok_or(OUT_OF_RANGE)?;
+    let datetime = self.resolve_naive_datetime_with_offset(displacement)?;
+    let offset = FixedOffset::east_opt(displacement).ok_or(OUT_OF_RANGE)?;
 
-    match offset.from_local_datetime(&datetime) {
+    match offset.resolve_local_datetime(datetime) {
       MappedLocalTime::None => Err(IMPOSSIBLE),
-      MappedLocalTime::Single(t) => Ok(t),
+      MappedLocalTime::Single(instant) => Ok(instant),
       MappedLocalTime::Ambiguous(..) => Err(NOT_ENOUGH),
     }
   }
@@ -998,224 +1006,241 @@ impl Parsed {
   ///   - if the value would be outside the range of a [`NaiveDateTime`] or [`FixedOffset`].
   ///   - if any of the fields of `Parsed` are set to a value beyond their acceptable range.
   ///   - if the date does not exist.
-  pub fn to_datetime_with_timezone<Tz: TimeZone>(&self, tz: &Tz) -> ParseResult<DateTime<Tz>> {
-    // if we have `timestamp` specified, guess an offset from that.
-    let mut guessed_offset = 0;
-    if let Some(timestamp) = self.timestamp {
-      // make a naive `DateTime` from given timestamp and (if any) nanosecond.
-      // an empty `nanosecond` is always equal to zero, so missing nanosecond is fine.
-      let nanosecond = self.nanosecond.unwrap_or(0);
-      let dt = DateTime::from_timestamp(timestamp, nanosecond).ok_or(OUT_OF_RANGE)?.naive_utc();
-      guessed_offset = tz.offset_from_utc_datetime(&dt).fix().local_minus_utc();
-    }
-
-    // checks if the given `DateTime` has a consistent `Offset` with given `self.offset`.
-    let check_offset = |dt: &DateTime<Tz>| {
-      if let Some(offset) = self.offset {
-        dt.offset().fix().local_minus_utc() == offset
-      } else {
-        true
-      }
+  ///
+  /// A failed UTC offset lookup returns [`ZonedParseError::Offset`] with the instant and the
+  /// timezone's own error. Calendar errors are available in [`ZonedParseError::Fields`].
+  pub fn resolve_datetime_with_timezone<Tz: TimeZone>(&self, tz: &Tz) -> Result<DateTime<Tz>, ZonedParseError<Tz::OffsetError>> {
+    // A supplied timestamp is a UTC reading. Find its actual offset before reconstructing any
+    // missing wall fields. Without a timestamp there is no UTC reading to look up.
+    let timestamp_offset = self
+      .timestamp
+      .map(|seconds| {
+        let utc = DateTime::from_timestamp(seconds, self.nanosecond.unwrap_or(0)).ok_or(OUT_OF_RANGE)?;
+        tz.offset_from_utc_datetime(utc.naive_utc())
+          .map(|offset| offset.fix().local_minus_utc())
+          .map_err(|source| ZonedParseError::Offset {
+            instant: utc,
+            source,
+          })
+      })
+      .transpose()?;
+    let wall = self.resolve_naive_datetime_with_offset(timestamp_offset.unwrap_or(0))?;
+    let matches_fields = |instant: &DateTime<Tz>| {
+      self
+        .offset
+        .is_none_or(|specified| instant.offset().fix().local_minus_utc() == specified)
+        && self.matches_timestamp(instant.timestamp(), instant.timestamp_subsec_nanos())
     };
-
-    // `guessed_offset` should be correct when `self.timestamp` is given.
-    // it will be 0 otherwise, but this is fine as the algorithm ignores offset for that case.
-    let datetime = self.to_naive_datetime_with_offset(guessed_offset)?;
-    match tz.from_local_datetime(&datetime) {
+    let resolved = match tz.resolve_local_datetime(wall) {
       MappedLocalTime::None => Err(IMPOSSIBLE),
-      MappedLocalTime::Single(t) => {
-        if check_offset(&t) {
-          Ok(t)
-        } else {
-          Err(IMPOSSIBLE)
-        }
-      }
-      MappedLocalTime::Ambiguous(min, max) => {
-        // try to disambiguate two possible local dates by offset.
-        match (check_offset(&min), check_offset(&max)) {
-          (false, false) => Err(IMPOSSIBLE),
-          (false, true) => Ok(max),
-          (true, false) => Ok(min),
-          (true, true) => Err(NOT_ENOUGH),
-        }
-      }
-    }
+      MappedLocalTime::Single(instant) => matches_fields(&instant).then_some(instant).ok_or(IMPOSSIBLE),
+      // A parsed offset or timestamp can distinguish the two occurrences of a folded wall time.
+      // If both still agree, the fields do not select a unique instant.
+      MappedLocalTime::Ambiguous(early, late) => match (matches_fields(&early), matches_fields(&late)) {
+        (true, false) => Ok(early),
+        (false, true) => Ok(late),
+        (false, false) => Err(IMPOSSIBLE),
+        (true, true) => Err(NOT_ENOUGH),
+      },
+    };
+    resolved.map_err(ZonedParseError::Fields)
   }
 
+  #[must_use]
   /// Get the `year` field if set.
   ///
   /// See also [`set_year()`](Parsed::set_year).
   #[inline]
-  pub fn year(&self) -> Option<i32> {
+  pub const fn year(&self) -> Option<i32> {
     self.year
   }
 
+  #[must_use]
   /// Get the `year_div_100` field if set.
   ///
   /// See also [`set_year_div_100()`](Parsed::set_year_div_100).
   #[inline]
-  pub fn year_div_100(&self) -> Option<i32> {
+  pub const fn year_div_100(&self) -> Option<i32> {
     self.year_div_100
   }
 
+  #[must_use]
   /// Get the `year_mod_100` field if set.
   ///
   /// See also [`set_year_mod_100()`](Parsed::set_year_mod_100).
   #[inline]
-  pub fn year_mod_100(&self) -> Option<i32> {
+  pub const fn year_mod_100(&self) -> Option<i32> {
     self.year_mod_100
   }
 
+  #[must_use]
   /// Get the `isoyear` field that is part of an [ISO 8601 week date] if set.
   ///
   /// See also [`set_isoyear()`](Parsed::set_isoyear).
   ///
   /// [ISO 8601 week date]: crate::NaiveDate#week-date
   #[inline]
-  pub fn isoyear(&self) -> Option<i32> {
+  pub const fn isoyear(&self) -> Option<i32> {
     self.isoyear
   }
 
+  #[must_use]
   /// Get the `isoyear_div_100` field that is part of an [ISO 8601 week date] if set.
   ///
   /// See also [`set_isoyear_div_100()`](Parsed::set_isoyear_div_100).
   ///
   /// [ISO 8601 week date]: crate::NaiveDate#week-date
   #[inline]
-  pub fn isoyear_div_100(&self) -> Option<i32> {
+  pub const fn isoyear_div_100(&self) -> Option<i32> {
     self.isoyear_div_100
   }
 
+  #[must_use]
   /// Get the `isoyear_mod_100` field that is part of an [ISO 8601 week date] if set.
   ///
   /// See also [`set_isoyear_mod_100()`](Parsed::set_isoyear_mod_100).
   ///
   /// [ISO 8601 week date]: crate::NaiveDate#week-date
   #[inline]
-  pub fn isoyear_mod_100(&self) -> Option<i32> {
+  pub const fn isoyear_mod_100(&self) -> Option<i32> {
     self.isoyear_mod_100
   }
 
+  #[must_use]
   /// Get the `quarter` field if set.
   ///
   /// See also [`set_quarter()`](Parsed::set_quarter).
   #[inline]
-  pub fn quarter(&self) -> Option<u32> {
+  pub const fn quarter(&self) -> Option<u32> {
     self.quarter
   }
 
+  #[must_use]
   /// Get the `month` field if set.
   ///
   /// See also [`set_month()`](Parsed::set_month).
   #[inline]
-  pub fn month(&self) -> Option<u32> {
+  pub const fn month(&self) -> Option<u32> {
     self.month
   }
 
+  #[must_use]
   /// Get the `week_from_sun` field if set.
   ///
   /// See also [`set_week_from_sun()`](Parsed::set_week_from_sun).
   #[inline]
-  pub fn week_from_sun(&self) -> Option<u32> {
+  pub const fn week_from_sun(&self) -> Option<u32> {
     self.week_from_sun
   }
 
+  #[must_use]
   /// Get the `week_from_mon` field if set.
   ///
   /// See also [`set_week_from_mon()`](Parsed::set_week_from_mon).
   #[inline]
-  pub fn week_from_mon(&self) -> Option<u32> {
+  pub const fn week_from_mon(&self) -> Option<u32> {
     self.week_from_mon
   }
 
+  #[must_use]
   /// Get the `isoweek` field that is part of an [ISO 8601 week date] if set.
   ///
   /// See also [`set_isoweek()`](Parsed::set_isoweek).
   ///
   /// [ISO 8601 week date]: crate::NaiveDate#week-date
   #[inline]
-  pub fn isoweek(&self) -> Option<u32> {
+  pub const fn isoweek(&self) -> Option<u32> {
     self.isoweek
   }
 
+  #[must_use]
   /// Get the `weekday` field if set.
   ///
   /// See also [`set_weekday()`](Parsed::set_weekday).
   #[inline]
-  pub fn weekday(&self) -> Option<Weekday> {
+  pub const fn weekday(&self) -> Option<Weekday> {
     self.weekday
   }
 
+  #[must_use]
   /// Get the `ordinal` (day of the year) field if set.
   ///
   /// See also [`set_ordinal()`](Parsed::set_ordinal).
   #[inline]
-  pub fn ordinal(&self) -> Option<u32> {
+  pub const fn ordinal(&self) -> Option<u32> {
     self.ordinal
   }
 
+  #[must_use]
   /// Get the `day` of the month field if set.
   ///
   /// See also [`set_day()`](Parsed::set_day).
   #[inline]
-  pub fn day(&self) -> Option<u32> {
+  pub const fn day(&self) -> Option<u32> {
     self.day
   }
 
+  #[must_use]
   /// Get the `hour_div_12` field (am/pm) if set.
   ///
   /// 0 indicates AM and 1 indicates PM.
   ///
   /// See also [`set_ampm()`](Parsed::set_ampm) and [`set_hour()`](Parsed::set_hour).
   #[inline]
-  pub fn hour_div_12(&self) -> Option<u32> {
+  pub const fn hour_div_12(&self) -> Option<u32> {
     self.hour_div_12
   }
 
+  #[must_use]
   /// Get the `hour_mod_12` field if set.
   ///
   /// See also [`set_hour12()`](Parsed::set_hour12) and [`set_hour()`](Parsed::set_hour).
-  pub fn hour_mod_12(&self) -> Option<u32> {
+  pub const fn hour_mod_12(&self) -> Option<u32> {
     self.hour_mod_12
   }
 
+  #[must_use]
   /// Get the `minute` field if set.
   ///
   /// See also [`set_minute()`](Parsed::set_minute).
   #[inline]
-  pub fn minute(&self) -> Option<u32> {
+  pub const fn minute(&self) -> Option<u32> {
     self.minute
   }
 
+  #[must_use]
   /// Get the `second` field if set.
   ///
   /// See also [`set_second()`](Parsed::set_second).
   #[inline]
-  pub fn second(&self) -> Option<u32> {
+  pub const fn second(&self) -> Option<u32> {
     self.second
   }
 
+  #[must_use]
   /// Get the `nanosecond` field if set.
   ///
   /// See also [`set_nanosecond()`](Parsed::set_nanosecond).
   #[inline]
-  pub fn nanosecond(&self) -> Option<u32> {
+  pub const fn nanosecond(&self) -> Option<u32> {
     self.nanosecond
   }
 
+  #[must_use]
   /// Get the `timestamp` field if set.
   ///
   /// See also [`set_timestamp()`](Parsed::set_timestamp).
   #[inline]
-  pub fn timestamp(&self) -> Option<i64> {
+  pub const fn timestamp(&self) -> Option<i64> {
     self.timestamp
   }
 
+  #[must_use]
   /// Get the `offset` field if set.
   ///
   /// See also [`set_offset()`](Parsed::set_offset).
   #[inline]
-  pub fn offset(&self) -> Option<i32> {
+  pub const fn offset(&self) -> Option<i32> {
     self.offset
   }
 }
@@ -1231,723 +1256,984 @@ fn resolve_week_date(year: i32, week: u32, weekday: Weekday, week_start_day: Wee
 
   let first_day_of_year = NaiveDate::from_yo_opt(year, 1).ok_or(OUT_OF_RANGE)?;
   // Ordinal of the day at which week 1 starts.
-  let first_week_start = 1 + week_start_day.days_since(first_day_of_year.weekday()) as i32;
+  let first_week_start = 1_u32.saturating_add(week_start_day.days_since(first_day_of_year.weekday()));
   // Number of the `weekday`, which is 0 for the first day of the week.
-  let weekday = weekday.days_since(week_start_day) as i32;
-  let ordinal = first_week_start + (week as i32 - 1) * 7 + weekday;
-  if ordinal <= 0 {
-    return Err(IMPOSSIBLE);
-  }
-  first_day_of_year.with_ordinal(ordinal as u32).ok_or(IMPOSSIBLE)
+  let days_into_week = weekday.days_since(week_start_day);
+  let ordinal = first_week_start
+    .saturating_add(week.saturating_mul(7))
+    .saturating_add(days_into_week)
+    .checked_sub(7)
+    .ok_or(IMPOSSIBLE)?;
+  first_day_of_year.with_ordinal(ordinal).ok_or(IMPOSSIBLE)
 }
 
 #[cfg(test)]
 mod tests {
+  use core::convert::Infallible;
+
   use super::super::IMPOSSIBLE;
   use super::super::NOT_ENOUGH;
   use super::super::OUT_OF_RANGE;
   use super::Parsed;
-  use crate::Datelike;
+  use crate::Datelike as _;
+  use crate::DstTester;
+  use crate::EpochRules;
+  use crate::RulesUnavailable;
   use crate::Weekday::*;
+  use crate::format::StrftimeItems;
+  use crate::format::parse_and_remainder;
   use crate::naive::NaiveDate;
   use crate::naive::NaiveTime;
   use crate::offset::FixedOffset;
-  use crate::offset::TimeZone;
   use crate::offset::Utc;
 
+  /// Parsed fields, the original suffix and the offset resolution outcomes at each stage.
+  type PartialOffset = (
+    Parsed,
+    crate::ParseResult<&'static str>,
+    crate::ParseResult<FixedOffset>,
+    crate::ParseResult<FixedOffset>,
+    crate::ParseResult<()>,
+    crate::ParseResult<FixedOffset>,
+  );
+
   #[test]
-  fn test_parsed_set_fields() {
-    // year*, isoyear*
-    let mut p = Parsed::new();
-    assert_eq!(p.set_year(1987), Ok(()));
-    assert_eq!(p.set_year(1986), Err(IMPOSSIBLE));
-    assert_eq!(p.set_year(1988), Err(IMPOSSIBLE));
-    assert_eq!(p.set_year(1987), Ok(()));
-    assert_eq!(p.set_year_div_100(20), Ok(())); // independent to `year`
-    assert_eq!(p.set_year_div_100(21), Err(IMPOSSIBLE));
-    assert_eq!(p.set_year_div_100(19), Err(IMPOSSIBLE));
-    assert_eq!(p.set_year_mod_100(37), Ok(())); // ditto
-    assert_eq!(p.set_year_mod_100(38), Err(IMPOSSIBLE));
-    assert_eq!(p.set_year_mod_100(36), Err(IMPOSSIBLE));
-
-    let mut p = Parsed::new();
-    assert_eq!(p.set_year(0), Ok(()));
-    assert_eq!(p.set_year_div_100(0), Ok(()));
-    assert_eq!(p.set_year_mod_100(0), Ok(()));
-
-    let mut p = Parsed::new();
-    assert_eq!(p.set_year_div_100(-1), Err(OUT_OF_RANGE));
-    assert_eq!(p.set_year_mod_100(-1), Err(OUT_OF_RANGE));
-    assert_eq!(p.set_year(-1), Ok(()));
-    assert_eq!(p.set_year(-2), Err(IMPOSSIBLE));
-    assert_eq!(p.set_year(0), Err(IMPOSSIBLE));
-
-    let mut p = Parsed::new();
-    assert_eq!(p.set_year_div_100(0x1_0000_0008), Err(OUT_OF_RANGE));
-    assert_eq!(p.set_year_div_100(8), Ok(()));
-    assert_eq!(p.set_year_div_100(0x1_0000_0008), Err(OUT_OF_RANGE));
-
-    // month, week*, isoweek, ordinal, day, minute, second, nanosecond, offset
-    let mut p = Parsed::new();
-    assert_eq!(p.set_month(7), Ok(()));
-    assert_eq!(p.set_month(1), Err(IMPOSSIBLE));
-    assert_eq!(p.set_month(6), Err(IMPOSSIBLE));
-    assert_eq!(p.set_month(8), Err(IMPOSSIBLE));
-    assert_eq!(p.set_month(12), Err(IMPOSSIBLE));
-
-    let mut p = Parsed::new();
-    assert_eq!(p.set_month(8), Ok(()));
-    assert_eq!(p.set_month(0x1_0000_0008), Err(OUT_OF_RANGE));
-
-    // hour
-    let mut p = Parsed::new();
-    assert_eq!(p.set_hour(12), Ok(()));
-    assert_eq!(p.set_hour(11), Err(IMPOSSIBLE));
-    assert_eq!(p.set_hour(13), Err(IMPOSSIBLE));
-    assert_eq!(p.set_hour(12), Ok(()));
-    assert_eq!(p.set_ampm(false), Err(IMPOSSIBLE));
-    assert_eq!(p.set_ampm(true), Ok(()));
-    assert_eq!(p.set_hour12(12), Ok(()));
-    assert_eq!(p.set_hour12(0), Err(OUT_OF_RANGE)); // requires canonical representation
-    assert_eq!(p.set_hour12(1), Err(IMPOSSIBLE));
-    assert_eq!(p.set_hour12(11), Err(IMPOSSIBLE));
-
-    let mut p = Parsed::new();
-    assert_eq!(p.set_ampm(true), Ok(()));
-    assert_eq!(p.set_hour12(7), Ok(()));
-    assert_eq!(p.set_hour(7), Err(IMPOSSIBLE));
-    assert_eq!(p.set_hour(18), Err(IMPOSSIBLE));
-    assert_eq!(p.set_hour(19), Ok(()));
-
-    // timestamp
-    let mut p = Parsed::new();
-    assert_eq!(p.set_timestamp(1_234_567_890), Ok(()));
-    assert_eq!(p.set_timestamp(1_234_567_889), Err(IMPOSSIBLE));
-    assert_eq!(p.set_timestamp(1_234_567_891), Err(IMPOSSIBLE));
+  fn resolves_the_offset_independently_of_the_civil_fields() -> crate::PredicateTest<PartialOffset> {
+    let mut fields = Parsed::default();
+    let suffix = parse_and_remainder(
+      &mut fields,
+      "2038-01-19 03:14 +23:59 payload",
+      StrftimeItems::new("%Y-%m-%d %H:%M %:z"),
+    );
+    let valid = fields.resolve_fixed_offset();
+    let mut offset_only = Parsed::default();
+    let missing = offset_only.resolve_fixed_offset();
+    let stored = offset_only.set_offset(86_400);
+    let outside = offset_only.resolve_fixed_offset();
+    strict_test_support::ensure_that(
+      (fields, suffix, valid, missing, stored, outside),
+      "prefix parsing preserves the suffix; offset resolution distinguishes absent, valid, and out-of-range fields",
+      |&(parsed, remainder, resolved, absent, accepted, rejected)| {
+        (parsed.year(), parsed.month(), parsed.day(), parsed.minute(), parsed.second()) == (Some(2038), Some(1), Some(19), Some(14), None)
+          && parsed.offset() == Some(86_340)
+          && remainder == Ok(" payload")
+          && resolved.is_ok_and(|offset| offset.local_minus_utc() == 86_340)
+          && absent == Err(NOT_ENOUGH)
+          && accepted.is_ok()
+          && rejected == Err(OUT_OF_RANGE)
+      },
+    )
+    .map(drop)
+    .map_err(Box::new)
   }
 
-  #[test]
-  fn test_parsed_set_range() {
-    assert_eq!(Parsed::new().set_year(i32::MIN as i64 - 1), Err(OUT_OF_RANGE));
-    assert!(Parsed::new().set_year(i32::MIN as i64).is_ok());
-    assert!(Parsed::new().set_year(i32::MAX as i64).is_ok());
-    assert_eq!(Parsed::new().set_year(i32::MAX as i64 + 1), Err(OUT_OF_RANGE));
+  /// Result of parsing with a timezone whose UTC offset is always available.
+  type CertainZone<Zone> = Result<crate::DateTime<Zone>, crate::ZonedParseError<Infallible>>;
 
-    assert_eq!(Parsed::new().set_year_div_100(-1), Err(OUT_OF_RANGE));
-    assert!(Parsed::new().set_year_div_100(0).is_ok());
-    assert!(Parsed::new().set_year_div_100(i32::MAX as i64).is_ok());
-    assert_eq!(Parsed::new().set_year_div_100(i32::MAX as i64 + 1), Err(OUT_OF_RANGE));
-
-    assert_eq!(Parsed::new().set_year_mod_100(-1), Err(OUT_OF_RANGE));
-    assert!(Parsed::new().set_year_mod_100(0).is_ok());
-    assert!(Parsed::new().set_year_mod_100(99).is_ok());
-    assert_eq!(Parsed::new().set_year_mod_100(100), Err(OUT_OF_RANGE));
-
-    assert_eq!(Parsed::new().set_isoyear(i32::MIN as i64 - 1), Err(OUT_OF_RANGE));
-    assert!(Parsed::new().set_isoyear(i32::MIN as i64).is_ok());
-    assert!(Parsed::new().set_isoyear(i32::MAX as i64).is_ok());
-    assert_eq!(Parsed::new().set_isoyear(i32::MAX as i64 + 1), Err(OUT_OF_RANGE));
-
-    assert_eq!(Parsed::new().set_isoyear_div_100(-1), Err(OUT_OF_RANGE));
-    assert!(Parsed::new().set_isoyear_div_100(0).is_ok());
-    assert!(Parsed::new().set_isoyear_div_100(99).is_ok());
-    assert_eq!(Parsed::new().set_isoyear_div_100(i32::MAX as i64 + 1), Err(OUT_OF_RANGE));
-
-    assert_eq!(Parsed::new().set_isoyear_mod_100(-1), Err(OUT_OF_RANGE));
-    assert!(Parsed::new().set_isoyear_mod_100(0).is_ok());
-    assert!(Parsed::new().set_isoyear_mod_100(99).is_ok());
-    assert_eq!(Parsed::new().set_isoyear_mod_100(100), Err(OUT_OF_RANGE));
-
-    assert_eq!(Parsed::new().set_quarter(0), Err(OUT_OF_RANGE));
-    assert!(Parsed::new().set_quarter(1).is_ok());
-    assert!(Parsed::new().set_quarter(4).is_ok());
-    assert_eq!(Parsed::new().set_quarter(5), Err(OUT_OF_RANGE));
-
-    assert_eq!(Parsed::new().set_month(0), Err(OUT_OF_RANGE));
-    assert!(Parsed::new().set_month(1).is_ok());
-    assert!(Parsed::new().set_month(12).is_ok());
-    assert_eq!(Parsed::new().set_month(13), Err(OUT_OF_RANGE));
-
-    assert_eq!(Parsed::new().set_week_from_sun(-1), Err(OUT_OF_RANGE));
-    assert!(Parsed::new().set_week_from_sun(0).is_ok());
-    assert!(Parsed::new().set_week_from_sun(53).is_ok());
-    assert_eq!(Parsed::new().set_week_from_sun(54), Err(OUT_OF_RANGE));
-
-    assert_eq!(Parsed::new().set_week_from_mon(-1), Err(OUT_OF_RANGE));
-    assert!(Parsed::new().set_week_from_mon(0).is_ok());
-    assert!(Parsed::new().set_week_from_mon(53).is_ok());
-    assert_eq!(Parsed::new().set_week_from_mon(54), Err(OUT_OF_RANGE));
-
-    assert_eq!(Parsed::new().set_isoweek(0), Err(OUT_OF_RANGE));
-    assert!(Parsed::new().set_isoweek(1).is_ok());
-    assert!(Parsed::new().set_isoweek(53).is_ok());
-    assert_eq!(Parsed::new().set_isoweek(54), Err(OUT_OF_RANGE));
-
-    assert_eq!(Parsed::new().set_ordinal(0), Err(OUT_OF_RANGE));
-    assert!(Parsed::new().set_ordinal(1).is_ok());
-    assert!(Parsed::new().set_ordinal(366).is_ok());
-    assert_eq!(Parsed::new().set_ordinal(367), Err(OUT_OF_RANGE));
-
-    assert_eq!(Parsed::new().set_day(0), Err(OUT_OF_RANGE));
-    assert!(Parsed::new().set_day(1).is_ok());
-    assert!(Parsed::new().set_day(31).is_ok());
-    assert_eq!(Parsed::new().set_day(32), Err(OUT_OF_RANGE));
-
-    assert_eq!(Parsed::new().set_hour12(0), Err(OUT_OF_RANGE));
-    assert!(Parsed::new().set_hour12(1).is_ok());
-    assert!(Parsed::new().set_hour12(12).is_ok());
-    assert_eq!(Parsed::new().set_hour12(13), Err(OUT_OF_RANGE));
-
-    assert_eq!(Parsed::new().set_hour(-1), Err(OUT_OF_RANGE));
-    assert!(Parsed::new().set_hour(0).is_ok());
-    assert!(Parsed::new().set_hour(23).is_ok());
-    assert_eq!(Parsed::new().set_hour(24), Err(OUT_OF_RANGE));
-
-    assert_eq!(Parsed::new().set_minute(-1), Err(OUT_OF_RANGE));
-    assert!(Parsed::new().set_minute(0).is_ok());
-    assert!(Parsed::new().set_minute(59).is_ok());
-    assert_eq!(Parsed::new().set_minute(60), Err(OUT_OF_RANGE));
-
-    assert_eq!(Parsed::new().set_second(-1), Err(OUT_OF_RANGE));
-    assert!(Parsed::new().set_second(0).is_ok());
-    assert!(Parsed::new().set_second(60).is_ok());
-    assert_eq!(Parsed::new().set_second(61), Err(OUT_OF_RANGE));
-
-    assert_eq!(Parsed::new().set_nanosecond(-1), Err(OUT_OF_RANGE));
-    assert!(Parsed::new().set_nanosecond(0).is_ok());
-    assert!(Parsed::new().set_nanosecond(999_999_999).is_ok());
-    assert_eq!(Parsed::new().set_nanosecond(1_000_000_000), Err(OUT_OF_RANGE));
-
-    assert!(Parsed::new().set_timestamp(i64::MIN).is_ok());
-    assert!(Parsed::new().set_timestamp(i64::MAX).is_ok());
-
-    assert_eq!(Parsed::new().set_offset(i32::MIN as i64 - 1), Err(OUT_OF_RANGE));
-    assert!(Parsed::new().set_offset(i32::MIN as i64).is_ok());
-    assert!(Parsed::new().set_offset(i32::MAX as i64).is_ok());
-    assert_eq!(Parsed::new().set_offset(i32::MAX as i64 + 1), Err(OUT_OF_RANGE));
-  }
+  /// Parsed wall time and the complete result of resolving it through the seasonal rules.
+  type FoldCase = (Parsed, CertainZone<DstTester>, crate::ParseResult<(i64, i32)>);
 
   #[test]
-  fn test_parsed_to_naive_date() {
-    macro_rules! parse {
-            ($($k:ident: $v:expr),*) => (
-                Parsed { $($k: Some($v),)* ..Parsed::new() }.to_naive_date()
-            )
-        }
-
-    let ymd = |y, m, d| Ok(NaiveDate::from_ymd_opt(y, m, d).unwrap());
-
-    // ymd: omission of fields
-    assert_eq!(parse!(), Err(NOT_ENOUGH));
-    assert_eq!(parse!(year: 1984), Err(NOT_ENOUGH));
-    assert_eq!(parse!(year: 1984, month: 1), Err(NOT_ENOUGH));
-    assert_eq!(parse!(year: 1984, month: 1, day: 2), ymd(1984, 1, 2));
-    assert_eq!(parse!(year: 1984, day: 2), Err(NOT_ENOUGH));
-    assert_eq!(parse!(year_div_100: 19), Err(NOT_ENOUGH));
-    assert_eq!(parse!(year_div_100: 19, year_mod_100: 84), Err(NOT_ENOUGH));
-    assert_eq!(parse!(year_div_100: 19, year_mod_100: 84, month: 1), Err(NOT_ENOUGH));
-    assert_eq!(parse!(year_div_100: 19, year_mod_100: 84, month: 1, day: 2), ymd(1984, 1, 2));
-    assert_eq!(parse!(year_div_100: 19, year_mod_100: 84, day: 2), Err(NOT_ENOUGH));
-    assert_eq!(parse!(year_div_100: 19, month: 1, day: 2), Err(NOT_ENOUGH));
-    assert_eq!(parse!(year_mod_100: 70, month: 1, day: 2), ymd(1970, 1, 2));
-    assert_eq!(parse!(year_mod_100: 69, month: 1, day: 2), ymd(2069, 1, 2));
-
-    // ymd: out-of-range conditions
-    assert_eq!(parse!(year_div_100: 19, year_mod_100: 84, month: 2, day: 29), ymd(1984, 2, 29));
-    assert_eq!(parse!(year_div_100: 19, year_mod_100: 83, month: 2, day: 29), Err(OUT_OF_RANGE));
-    assert_eq!(parse!(year_div_100: 19, year_mod_100: 83, month: 13, day: 1), Err(OUT_OF_RANGE));
-    assert_eq!(parse!(year_div_100: 19, year_mod_100: 83, month: 12, day: 31), ymd(1983, 12, 31));
-    assert_eq!(parse!(year_div_100: 19, year_mod_100: 83, month: 12, day: 32), Err(OUT_OF_RANGE));
-    assert_eq!(parse!(year_div_100: 19, year_mod_100: 83, month: 12, day: 0), Err(OUT_OF_RANGE));
-    assert_eq!(parse!(year_div_100: 19, year_mod_100: 100, month: 1, day: 1), Err(OUT_OF_RANGE));
-    assert_eq!(parse!(year_div_100: 19, year_mod_100: -1, month: 1, day: 1), Err(OUT_OF_RANGE));
-    assert_eq!(parse!(year_div_100: 0, year_mod_100: 0, month: 1, day: 1), ymd(0, 1, 1));
-    assert_eq!(parse!(year_div_100: -1, year_mod_100: 42, month: 1, day: 1), Err(IMPOSSIBLE));
-    let max_year = NaiveDate::MAX.year();
-    assert_eq!(
-      parse!(year_div_100: max_year / 100,
-                          year_mod_100: max_year % 100, month: 1, day: 1),
-      ymd(max_year, 1, 1)
-    );
-    assert_eq!(
-      parse!(year_div_100: (max_year + 1) / 100,
-                          year_mod_100: (max_year + 1) % 100, month: 1, day: 1),
-      Err(OUT_OF_RANGE)
-    );
-
-    // ymd: conflicting inputs
-    assert_eq!(parse!(year: 1984, year_div_100: 19, month: 1, day: 1), ymd(1984, 1, 1));
-    assert_eq!(parse!(year: 1984, year_div_100: 20, month: 1, day: 1), Err(IMPOSSIBLE));
-    assert_eq!(parse!(year: 1984, year_mod_100: 84, month: 1, day: 1), ymd(1984, 1, 1));
-    assert_eq!(parse!(year: 1984, year_mod_100: 83, month: 1, day: 1), Err(IMPOSSIBLE));
-    assert_eq!(
-      parse!(year: 1984, year_div_100: 19, year_mod_100: 84, month: 1, day: 1),
-      ymd(1984, 1, 1)
-    );
-    assert_eq!(
-      parse!(year: 1984, year_div_100: 18, year_mod_100: 94, month: 1, day: 1),
-      Err(IMPOSSIBLE)
-    );
-    assert_eq!(
-      parse!(year: 1984, year_div_100: 18, year_mod_100: 184, month: 1, day: 1),
-      Err(OUT_OF_RANGE)
-    );
-    assert_eq!(
-      parse!(year: -1, year_div_100: 0, year_mod_100: -1, month: 1, day: 1),
-      Err(OUT_OF_RANGE)
-    );
-    assert_eq!(
-      parse!(year: -1, year_div_100: -1, year_mod_100: 99, month: 1, day: 1),
-      Err(IMPOSSIBLE)
-    );
-    assert_eq!(parse!(year: -1, year_div_100: 0, month: 1, day: 1), Err(IMPOSSIBLE));
-    assert_eq!(parse!(year: -1, year_mod_100: 99, month: 1, day: 1), Err(IMPOSSIBLE));
-
-    // quarters
-    assert_eq!(parse!(year: 2000, quarter: 1), Err(NOT_ENOUGH));
-    assert_eq!(parse!(year: 2000, quarter: 1, month: 1, day: 1), ymd(2000, 1, 1));
-    assert_eq!(parse!(year: 2000, quarter: 2, month: 4, day: 1), ymd(2000, 4, 1));
-    assert_eq!(parse!(year: 2000, quarter: 3, month: 7, day: 1), ymd(2000, 7, 1));
-    assert_eq!(parse!(year: 2000, quarter: 4, month: 10, day: 1), ymd(2000, 10, 1));
-
-    // quarter: conflicting inputs
-    assert_eq!(parse!(year: 2000, quarter: 2, month: 3, day: 31), Err(IMPOSSIBLE));
-    assert_eq!(parse!(year: 2000, quarter: 4, month: 3, day: 31), Err(IMPOSSIBLE));
-
-    // weekdates
-    assert_eq!(parse!(year: 2000, week_from_mon: 0), Err(NOT_ENOUGH));
-    assert_eq!(parse!(year: 2000, week_from_sun: 0), Err(NOT_ENOUGH));
-    assert_eq!(parse!(year: 2000, weekday: Sun), Err(NOT_ENOUGH));
-    assert_eq!(parse!(year: 2000, week_from_mon: 0, weekday: Fri), Err(IMPOSSIBLE));
-    assert_eq!(parse!(year: 2000, week_from_sun: 0, weekday: Fri), Err(IMPOSSIBLE));
-    assert_eq!(parse!(year: 2000, week_from_mon: 0, weekday: Sat), ymd(2000, 1, 1));
-    assert_eq!(parse!(year: 2000, week_from_sun: 0, weekday: Sat), ymd(2000, 1, 1));
-    assert_eq!(parse!(year: 2000, week_from_mon: 0, weekday: Sun), ymd(2000, 1, 2));
-    assert_eq!(parse!(year: 2000, week_from_sun: 1, weekday: Sun), ymd(2000, 1, 2));
-    assert_eq!(parse!(year: 2000, week_from_mon: 1, weekday: Mon), ymd(2000, 1, 3));
-    assert_eq!(parse!(year: 2000, week_from_sun: 1, weekday: Mon), ymd(2000, 1, 3));
-    assert_eq!(parse!(year: 2000, week_from_mon: 1, weekday: Sat), ymd(2000, 1, 8));
-    assert_eq!(parse!(year: 2000, week_from_sun: 1, weekday: Sat), ymd(2000, 1, 8));
-    assert_eq!(parse!(year: 2000, week_from_mon: 1, weekday: Sun), ymd(2000, 1, 9));
-    assert_eq!(parse!(year: 2000, week_from_sun: 2, weekday: Sun), ymd(2000, 1, 9));
-    assert_eq!(parse!(year: 2000, week_from_mon: 2, weekday: Mon), ymd(2000, 1, 10));
-    assert_eq!(parse!(year: 2000, week_from_sun: 52, weekday: Sat), ymd(2000, 12, 30));
-    assert_eq!(parse!(year: 2000, week_from_sun: 53, weekday: Sun), ymd(2000, 12, 31));
-    assert_eq!(parse!(year: 2000, week_from_sun: 53, weekday: Mon), Err(IMPOSSIBLE));
-    assert_eq!(parse!(year: 2000, week_from_sun: 0xffffffff, weekday: Mon), Err(OUT_OF_RANGE));
-    assert_eq!(parse!(year: 2006, week_from_sun: 0, weekday: Sat), Err(IMPOSSIBLE));
-    assert_eq!(parse!(year: 2006, week_from_sun: 1, weekday: Sun), ymd(2006, 1, 1));
-
-    // weekdates: conflicting inputs
-    assert_eq!(
-      parse!(year: 2000, week_from_mon: 1, week_from_sun: 1, weekday: Sat),
-      ymd(2000, 1, 8)
-    );
-    assert_eq!(
-      parse!(year: 2000, week_from_mon: 1, week_from_sun: 2, weekday: Sun),
-      ymd(2000, 1, 9)
-    );
-    assert_eq!(
-      parse!(year: 2000, week_from_mon: 1, week_from_sun: 1, weekday: Sun),
-      Err(IMPOSSIBLE)
-    );
-    assert_eq!(
-      parse!(year: 2000, week_from_mon: 2, week_from_sun: 2, weekday: Sun),
-      Err(IMPOSSIBLE)
-    );
-
-    // ISO weekdates
-    assert_eq!(parse!(isoyear: 2004, isoweek: 53), Err(NOT_ENOUGH));
-    assert_eq!(parse!(isoyear: 2004, isoweek: 53, weekday: Fri), ymd(2004, 12, 31));
-    assert_eq!(parse!(isoyear: 2004, isoweek: 53, weekday: Sat), ymd(2005, 1, 1));
-    assert_eq!(parse!(isoyear: 2004, isoweek: 0xffffffff, weekday: Sat), Err(OUT_OF_RANGE));
-    assert_eq!(parse!(isoyear: 2005, isoweek: 0, weekday: Thu), Err(OUT_OF_RANGE));
-    assert_eq!(parse!(isoyear: 2005, isoweek: 5, weekday: Thu), ymd(2005, 2, 3));
-    assert_eq!(parse!(isoyear: 2005, weekday: Thu), Err(NOT_ENOUGH));
-
-    // year and ordinal
-    assert_eq!(parse!(ordinal: 123), Err(NOT_ENOUGH));
-    assert_eq!(parse!(year: 2000, ordinal: 0), Err(OUT_OF_RANGE));
-    assert_eq!(parse!(year: 2000, ordinal: 1), ymd(2000, 1, 1));
-    assert_eq!(parse!(year: 2000, ordinal: 60), ymd(2000, 2, 29));
-    assert_eq!(parse!(year: 2000, ordinal: 61), ymd(2000, 3, 1));
-    assert_eq!(parse!(year: 2000, ordinal: 366), ymd(2000, 12, 31));
-    assert_eq!(parse!(year: 2000, ordinal: 367), Err(OUT_OF_RANGE));
-    assert_eq!(parse!(year: 2000, ordinal: 0xffffffff), Err(OUT_OF_RANGE));
-    assert_eq!(parse!(year: 2100, ordinal: 0), Err(OUT_OF_RANGE));
-    assert_eq!(parse!(year: 2100, ordinal: 1), ymd(2100, 1, 1));
-    assert_eq!(parse!(year: 2100, ordinal: 59), ymd(2100, 2, 28));
-    assert_eq!(parse!(year: 2100, ordinal: 60), ymd(2100, 3, 1));
-    assert_eq!(parse!(year: 2100, ordinal: 365), ymd(2100, 12, 31));
-    assert_eq!(parse!(year: 2100, ordinal: 366), Err(OUT_OF_RANGE));
-    assert_eq!(parse!(year: 2100, ordinal: 0xffffffff), Err(OUT_OF_RANGE));
-
-    // more complex cases
-    assert_eq!(
-      parse!(year: 2014, month: 12, day: 31, ordinal: 365, isoyear: 2015, isoweek: 1,
-                          week_from_sun: 52, week_from_mon: 52, weekday: Wed),
-      ymd(2014, 12, 31)
-    );
-    assert_eq!(
-      parse!(year: 2014, month: 12, ordinal: 365, isoyear: 2015, isoweek: 1,
-                          week_from_sun: 52, week_from_mon: 52),
-      ymd(2014, 12, 31)
-    );
-    assert_eq!(
-      parse!(year: 2014, month: 12, day: 31, ordinal: 365, isoyear: 2014, isoweek: 53,
-                          week_from_sun: 52, week_from_mon: 52, weekday: Wed),
-      Err(IMPOSSIBLE)
-    ); // no ISO week date 2014-W53-3
-    assert_eq!(
-      parse!(year: 2012, isoyear: 2015, isoweek: 1,
-                          week_from_sun: 52, week_from_mon: 52),
-      Err(NOT_ENOUGH)
-    ); // ambiguous (2014-12-29, 2014-12-30, 2014-12-31)
-    assert_eq!(parse!(year_div_100: 20, isoyear_mod_100: 15, ordinal: 366), Err(NOT_ENOUGH));
-    // technically unique (2014-12-31) but Chrono gives up
-  }
-
-  #[test]
-  fn test_parsed_to_naive_time() {
-    macro_rules! parse {
-            ($($k:ident: $v:expr),*) => (
-                Parsed { $($k: Some($v),)* ..Parsed::new() }.to_naive_time()
-            )
-        }
-
-    let hms = |h, m, s| Ok(NaiveTime::from_hms_opt(h, m, s).unwrap());
-    let hmsn = |h, m, s, n| Ok(NaiveTime::from_hms_nano_opt(h, m, s, n).unwrap());
-
-    // omission of fields
-    assert_eq!(parse!(), Err(NOT_ENOUGH));
-    assert_eq!(parse!(hour_div_12: 0), Err(NOT_ENOUGH));
-    assert_eq!(parse!(hour_div_12: 0, hour_mod_12: 1), Err(NOT_ENOUGH));
-    assert_eq!(parse!(hour_div_12: 0, hour_mod_12: 1, minute: 23), hms(1, 23, 0));
-    assert_eq!(parse!(hour_div_12: 0, hour_mod_12: 1, minute: 23, second: 45), hms(1, 23, 45));
-    assert_eq!(
-      parse!(hour_div_12: 0, hour_mod_12: 1, minute: 23, second: 45,
-                          nanosecond: 678_901_234),
-      hmsn(1, 23, 45, 678_901_234)
-    );
-    assert_eq!(parse!(hour_div_12: 1, hour_mod_12: 11, minute: 45, second: 6), hms(23, 45, 6));
-    assert_eq!(parse!(hour_mod_12: 1, minute: 23), Err(NOT_ENOUGH));
-    assert_eq!(
-      parse!(hour_div_12: 0, hour_mod_12: 1, minute: 23, nanosecond: 456_789_012),
-      Err(NOT_ENOUGH)
-    );
-
-    // out-of-range conditions
-    assert_eq!(parse!(hour_div_12: 2, hour_mod_12: 0, minute: 0), Err(OUT_OF_RANGE));
-    assert_eq!(parse!(hour_div_12: 1, hour_mod_12: 12, minute: 0), Err(OUT_OF_RANGE));
-    assert_eq!(parse!(hour_div_12: 0, hour_mod_12: 1, minute: 60), Err(OUT_OF_RANGE));
-    assert_eq!(parse!(hour_div_12: 0, hour_mod_12: 1, minute: 23, second: 61), Err(OUT_OF_RANGE));
-    assert_eq!(
-      parse!(hour_div_12: 0, hour_mod_12: 1, minute: 23, second: 34,
-                          nanosecond: 1_000_000_000),
-      Err(OUT_OF_RANGE)
-    );
-
-    // leap seconds
-    assert_eq!(
-      parse!(hour_div_12: 0, hour_mod_12: 1, minute: 23, second: 60),
-      hmsn(1, 23, 59, 1_000_000_000)
-    );
-    assert_eq!(
-      parse!(hour_div_12: 0, hour_mod_12: 1, minute: 23, second: 60,
-                          nanosecond: 999_999_999),
-      hmsn(1, 23, 59, 1_999_999_999)
-    );
-  }
-
-  #[test]
-  fn test_parsed_to_naive_datetime_with_offset() {
-    macro_rules! parse {
-            (offset = $offset:expr; $($k:ident: $v:expr),*) => (
-                Parsed { $($k: Some($v),)* ..Parsed::new() }.to_naive_datetime_with_offset($offset)
-            );
-            ($($k:ident: $v:expr),*) => (parse!(offset = 0; $($k: $v),*))
-        }
-
-    let ymdhms = |y, m, d, h, n, s| Ok(NaiveDate::from_ymd_opt(y, m, d).unwrap().and_hms_opt(h, n, s).unwrap());
-    let ymdhmsn = |y, m, d, h, n, s, nano| {
-      Ok(
-        NaiveDate::from_ymd_opt(y, m, d)
-          .unwrap()
-          .and_hms_nano_opt(h, n, s, nano)
-          .unwrap(),
-      )
+  fn timestamps_and_offsets_select_the_requested_occurrence_of_a_fold() -> crate::PredicateTest<Option<[FoldCase; 10]>> {
+    use crate::Offset as _;
+    let early = 1_649_953_800;
+    let late = 1_649_957_400;
+    let wall = Parsed {
+      year: Some(2022),
+      month: Some(4),
+      day: Some(15),
+      hour_div_12: Some(0),
+      hour_mod_12: Some(1),
+      minute: Some(30),
+      ..Parsed::new()
     };
-
-    // omission of fields
-    assert_eq!(parse!(), Err(NOT_ENOUGH));
-    assert_eq!(
-      parse!(year: 2015, month: 1, day: 30,
-                          hour_div_12: 1, hour_mod_12: 2, minute: 38),
-      ymdhms(2015, 1, 30, 14, 38, 0)
-    );
-    assert_eq!(
-      parse!(year: 1997, month: 1, day: 30,
-                          hour_div_12: 1, hour_mod_12: 2, minute: 38, second: 5),
-      ymdhms(1997, 1, 30, 14, 38, 5)
-    );
-    assert_eq!(
-      parse!(year: 2012, ordinal: 34, hour_div_12: 0, hour_mod_12: 5,
-                          minute: 6, second: 7, nanosecond: 890_123_456),
-      ymdhmsn(2012, 2, 3, 5, 6, 7, 890_123_456)
-    );
-    assert_eq!(parse!(timestamp: 0), ymdhms(1970, 1, 1, 0, 0, 0));
-    assert_eq!(parse!(timestamp: 1, nanosecond: 0), ymdhms(1970, 1, 1, 0, 0, 1));
-    assert_eq!(parse!(timestamp: 1, nanosecond: 1), ymdhmsn(1970, 1, 1, 0, 0, 1, 1));
-    assert_eq!(parse!(timestamp: 1_420_000_000), ymdhms(2014, 12, 31, 4, 26, 40));
-    assert_eq!(parse!(timestamp: -0x1_0000_0000), ymdhms(1833, 11, 24, 17, 31, 44));
-
-    // full fields
-    assert_eq!(
-      parse!(year: 2014, year_div_100: 20, year_mod_100: 14, month: 12, day: 31,
-                          ordinal: 365, isoyear: 2015, isoyear_div_100: 20, isoyear_mod_100: 15,
-                          isoweek: 1, week_from_sun: 52, week_from_mon: 52, weekday: Wed,
-                          hour_div_12: 0, hour_mod_12: 4, minute: 26, second: 40,
-                          nanosecond: 12_345_678, timestamp: 1_420_000_000),
-      ymdhmsn(2014, 12, 31, 4, 26, 40, 12_345_678)
-    );
-    assert_eq!(
-      parse!(year: 2014, year_div_100: 20, year_mod_100: 14, month: 12, day: 31,
-                          ordinal: 365, isoyear: 2015, isoyear_div_100: 20, isoyear_mod_100: 15,
-                          isoweek: 1, week_from_sun: 52, week_from_mon: 52, weekday: Wed,
-                          hour_div_12: 0, hour_mod_12: 4, minute: 26, second: 40,
-                          nanosecond: 12_345_678, timestamp: 1_419_999_999),
-      Err(IMPOSSIBLE)
-    );
-    assert_eq!(
-      parse!(offset = 32400;
-                          year: 2014, year_div_100: 20, year_mod_100: 14, month: 12, day: 31,
-                          ordinal: 365, isoyear: 2015, isoyear_div_100: 20, isoyear_mod_100: 15,
-                          isoweek: 1, week_from_sun: 52, week_from_mon: 52, weekday: Wed,
-                          hour_div_12: 0, hour_mod_12: 4, minute: 26, second: 40,
-                          nanosecond: 12_345_678, timestamp: 1_419_967_600),
-      ymdhmsn(2014, 12, 31, 4, 26, 40, 12_345_678)
-    );
-
-    // more timestamps
-    let max_days_from_year_1970 = NaiveDate::MAX.signed_duration_since(NaiveDate::from_ymd_opt(1970, 1, 1).unwrap());
-    let year_0_from_year_1970 = NaiveDate::from_ymd_opt(0, 1, 1)
-      .unwrap()
-      .signed_duration_since(NaiveDate::from_ymd_opt(1970, 1, 1).unwrap());
-    let min_days_from_year_1970 = NaiveDate::MIN.signed_duration_since(NaiveDate::from_ymd_opt(1970, 1, 1).unwrap());
-    assert_eq!(
-      parse!(timestamp: min_days_from_year_1970.num_seconds()),
-      ymdhms(NaiveDate::MIN.year(), 1, 1, 0, 0, 0)
-    );
-    assert_eq!(parse!(timestamp: year_0_from_year_1970.num_seconds()), ymdhms(0, 1, 1, 0, 0, 0));
-    assert_eq!(
-      parse!(timestamp: max_days_from_year_1970.num_seconds() + 86399),
-      ymdhms(NaiveDate::MAX.year(), 12, 31, 23, 59, 59)
-    );
-
-    // leap seconds #1: partial fields
-    assert_eq!(parse!(second: 59, timestamp: 1_341_100_798), Err(IMPOSSIBLE));
-    assert_eq!(parse!(second: 59, timestamp: 1_341_100_799), ymdhms(2012, 6, 30, 23, 59, 59));
-    assert_eq!(parse!(second: 59, timestamp: 1_341_100_800), Err(IMPOSSIBLE));
-    assert_eq!(
-      parse!(second: 60, timestamp: 1_341_100_799),
-      ymdhmsn(2012, 6, 30, 23, 59, 59, 1_000_000_000)
-    );
-    assert_eq!(
-      parse!(second: 60, timestamp: 1_341_100_800),
-      ymdhmsn(2012, 6, 30, 23, 59, 59, 1_000_000_000)
-    );
-    assert_eq!(parse!(second: 0, timestamp: 1_341_100_800), ymdhms(2012, 7, 1, 0, 0, 0));
-    assert_eq!(parse!(second: 1, timestamp: 1_341_100_800), Err(IMPOSSIBLE));
-    assert_eq!(parse!(second: 60, timestamp: 1_341_100_801), Err(IMPOSSIBLE));
-
-    // leap seconds #2: full fields
-    // we need to have separate tests for them since it uses another control flow.
-    assert_eq!(
-      parse!(year: 2012, ordinal: 182, hour_div_12: 1, hour_mod_12: 11,
-                          minute: 59, second: 59, timestamp: 1_341_100_798),
-      Err(IMPOSSIBLE)
-    );
-    assert_eq!(
-      parse!(year: 2012, ordinal: 182, hour_div_12: 1, hour_mod_12: 11,
-                          minute: 59, second: 59, timestamp: 1_341_100_799),
-      ymdhms(2012, 6, 30, 23, 59, 59)
-    );
-    assert_eq!(
-      parse!(year: 2012, ordinal: 182, hour_div_12: 1, hour_mod_12: 11,
-                          minute: 59, second: 59, timestamp: 1_341_100_800),
-      Err(IMPOSSIBLE)
-    );
-    assert_eq!(
-      parse!(year: 2012, ordinal: 182, hour_div_12: 1, hour_mod_12: 11,
-                          minute: 59, second: 60, timestamp: 1_341_100_799),
-      ymdhmsn(2012, 6, 30, 23, 59, 59, 1_000_000_000)
-    );
-    assert_eq!(
-      parse!(year: 2012, ordinal: 182, hour_div_12: 1, hour_mod_12: 11,
-                          minute: 59, second: 60, timestamp: 1_341_100_800),
-      ymdhmsn(2012, 6, 30, 23, 59, 59, 1_000_000_000)
-    );
-    assert_eq!(
-      parse!(year: 2012, ordinal: 183, hour_div_12: 0, hour_mod_12: 0,
-                          minute: 0, second: 0, timestamp: 1_341_100_800),
-      ymdhms(2012, 7, 1, 0, 0, 0)
-    );
-    assert_eq!(
-      parse!(year: 2012, ordinal: 183, hour_div_12: 0, hour_mod_12: 0,
-                          minute: 0, second: 1, timestamp: 1_341_100_800),
-      Err(IMPOSSIBLE)
-    );
-    assert_eq!(
-      parse!(year: 2012, ordinal: 182, hour_div_12: 1, hour_mod_12: 11,
-                          minute: 59, second: 60, timestamp: 1_341_100_801),
-      Err(IMPOSSIBLE)
-    );
-
-    // error codes
-    assert_eq!(
-      parse!(year: 2015, month: 1, day: 20, weekday: Tue,
-                          hour_div_12: 2, hour_mod_12: 1, minute: 35, second: 20),
-      Err(OUT_OF_RANGE)
-    ); // `hour_div_12` is out of range
-  }
-
-  #[test]
-  fn test_parsed_to_datetime() {
-    macro_rules! parse {
-            ($($k:ident: $v:expr),*) => (
-                Parsed { $($k: Some($v),)* ..Parsed::new() }.to_datetime()
-            )
-        }
-
-    let ymdhmsn = |y, m, d, h, n, s, nano, off| {
-      Ok(
-        FixedOffset::east_opt(off)
-          .unwrap()
-          .from_local_datetime(
-            &NaiveDate::from_ymd_opt(y, m, d)
-              .unwrap()
-              .and_hms_nano_opt(h, n, s, nano)
-              .unwrap(),
-          )
-          .unwrap(),
-      )
+    let gap = Parsed {
+      month: Some(9),
+      hour_mod_12: Some(2),
+      ..wall
     };
-
-    assert_eq!(parse!(offset: 0), Err(NOT_ENOUGH));
-    assert_eq!(
-      parse!(year: 2014, ordinal: 365, hour_div_12: 0, hour_mod_12: 4,
-                          minute: 26, second: 40, nanosecond: 12_345_678),
-      Err(NOT_ENOUGH)
-    );
-    assert_eq!(
-      parse!(year: 2014, ordinal: 365, hour_div_12: 0, hour_mod_12: 4,
-                          minute: 26, second: 40, nanosecond: 12_345_678, offset: 0),
-      ymdhmsn(2014, 12, 31, 4, 26, 40, 12_345_678, 0)
-    );
-    assert_eq!(
-      parse!(year: 2014, ordinal: 365, hour_div_12: 1, hour_mod_12: 1,
-                          minute: 26, second: 40, nanosecond: 12_345_678, offset: 32400),
-      ymdhmsn(2014, 12, 31, 13, 26, 40, 12_345_678, 32400)
-    );
-    assert_eq!(
-      parse!(year: 2014, ordinal: 365, hour_div_12: 0, hour_mod_12: 1,
-                          minute: 42, second: 4, nanosecond: 12_345_678, offset: -9876),
-      ymdhmsn(2014, 12, 31, 1, 42, 4, 12_345_678, -9876)
-    );
-    assert_eq!(
-      parse!(year: 2015, ordinal: 1, hour_div_12: 0, hour_mod_12: 4,
-                          minute: 26, second: 40, nanosecond: 12_345_678, offset: 86_400),
-      Err(OUT_OF_RANGE)
-    ); // `FixedOffset` does not support such huge offset
+    let fields_at = |base: &Parsed, timestamp, offset| Parsed {
+      timestamp,
+      offset,
+      ..*base
+    };
+    let readings = DstTester::new().map(|zone| {
+      let blank = Parsed::new();
+      [
+        (wall, Err(NOT_ENOUGH)),
+        (fields_at(&blank, Some(early), None), Ok((early, 32_400))),
+        (fields_at(&blank, Some(late), None), Ok((late, 28_800))),
+        (fields_at(&wall, Some(early), None), Ok((early, 32_400))),
+        (fields_at(&wall, Some(late), None), Ok((late, 28_800))),
+        (fields_at(&wall, None, Some(32_400)), Ok((early, 32_400))),
+        (fields_at(&wall, None, Some(28_800)), Ok((late, 28_800))),
+        (fields_at(&wall, None, Some(0)), Err(IMPOSSIBLE)),
+        (fields_at(&wall, Some(early), Some(28_800)), Err(IMPOSSIBLE)),
+        (gap, Err(IMPOSSIBLE)),
+      ]
+      .map(|(fields, expected)| (fields, fields.resolve_datetime_with_timezone(&zone), expected))
+    });
+    let occurrence_agrees = |&(_, ref result, expected): &FoldCase| {
+      result
+        .as_ref()
+        .map(|instant| (instant.timestamp(), instant.offset().fix().local_minus_utc()))
+        .map_err(|&failure| failure)
+        == expected.map_err(crate::ZonedParseError::Fields)
+    };
+    strict_test_support::ensure_that(
+      readings,
+      "explicit UTC seconds and offsets select the same occurrence and reject contradictions",
+      |cases| cases.as_ref().is_some_and(|rows| rows.iter().all(occurrence_agrees)),
+    )
+    .map(drop)
+    .map_err(Box::new)
   }
 
-  #[test]
-  fn test_parsed_to_datetime_with_timezone() {
-    macro_rules! parse {
-            ($tz:expr; $($k:ident: $v:expr),*) => (
-                Parsed { $($k: Some($v),)* ..Parsed::new() }.to_datetime_with_timezone(&$tz)
-            )
-        }
-
-    // single result from ymdhms
-    assert_eq!(
-      parse!(Utc;
-                          year: 2014, ordinal: 365, hour_div_12: 0, hour_mod_12: 4,
-                          minute: 26, second: 40, nanosecond: 12_345_678, offset: 0),
-      Ok(
-        Utc
-          .from_local_datetime(
-            &NaiveDate::from_ymd_opt(2014, 12, 31)
-              .unwrap()
-              .and_hms_nano_opt(4, 26, 40, 12_345_678)
-              .unwrap()
-          )
-          .unwrap()
-      )
-    );
-    assert_eq!(
-      parse!(Utc;
-                          year: 2014, ordinal: 365, hour_div_12: 1, hour_mod_12: 1,
-                          minute: 26, second: 40, nanosecond: 12_345_678, offset: 32400),
-      Err(IMPOSSIBLE)
-    );
-    assert_eq!(
-      parse!(FixedOffset::east_opt(32400).unwrap();
-                          year: 2014, ordinal: 365, hour_div_12: 0, hour_mod_12: 4,
-                          minute: 26, second: 40, nanosecond: 12_345_678, offset: 0),
-      Err(IMPOSSIBLE)
-    );
-    assert_eq!(
-      parse!(FixedOffset::east_opt(32400).unwrap();
-                          year: 2014, ordinal: 365, hour_div_12: 1, hour_mod_12: 1,
-                          minute: 26, second: 40, nanosecond: 12_345_678, offset: 32400),
-      Ok(
-        FixedOffset::east_opt(32400)
-          .unwrap()
-          .from_local_datetime(
-            &NaiveDate::from_ymd_opt(2014, 12, 31)
-              .unwrap()
-              .and_hms_nano_opt(13, 26, 40, 12_345_678)
-              .unwrap()
-          )
-          .unwrap()
-      )
-    );
-
-    // single result from timestamp
-    assert_eq!(
-      parse!(Utc; timestamp: 1_420_000_000, offset: 0),
-      Ok(Utc.with_ymd_and_hms(2014, 12, 31, 4, 26, 40).unwrap())
-    );
-    assert_eq!(parse!(Utc; timestamp: 1_420_000_000, offset: 32400), Err(IMPOSSIBLE));
-    assert_eq!(
-      parse!(FixedOffset::east_opt(32400).unwrap(); timestamp: 1_420_000_000, offset: 0),
-      Err(IMPOSSIBLE)
-    );
-    assert_eq!(
-      parse!(FixedOffset::east_opt(32400).unwrap(); timestamp: 1_420_000_000, offset: 32400),
-      Ok(
-        FixedOffset::east_opt(32400)
-          .unwrap()
-          .with_ymd_and_hms(2014, 12, 31, 13, 26, 40)
-          .unwrap()
-      )
-    );
-
-    // TODO test with a variable time zone (for None and Ambiguous cases)
-  }
+  /// Setter result and both independently parsed hour components.
+  type HourReading = (crate::ParseResult<()>, Option<u32>, Option<u32>);
 
   #[test]
-  fn issue_551() {
-    use crate::Weekday;
+  fn rejected_hour_preserves_both_previously_parsed_components() -> crate::ComparisonTest<[HourReading; 5]> {
     let mut parsed = Parsed::new();
+    let observe = |result, state: &Parsed| (result, state.hour_div_12(), state.hour_mod_12());
+    let readings = [
+      observe(parsed.set_hour12(7), &parsed),
+      observe(parsed.set_hour(20), &parsed),
+      observe(parsed.set_hour(19), &parsed),
+      observe(parsed.set_hour(7), &parsed),
+      observe(parsed.set_hour(24), &parsed),
+    ];
+    let expected = [
+      (Ok(()), None, Some(7)),
+      (Err(IMPOSSIBLE), None, Some(7)),
+      (Ok(()), Some(1), Some(7)),
+      (Err(IMPOSSIBLE), Some(1), Some(7)),
+      (Err(OUT_OF_RANGE), Some(1), Some(7)),
+    ];
+    strict_test_support::ensure_eq(readings, expected, "failed hour checks leave both clock fields available for retry")
+      .map(drop)
+      .map_err(Box::new)
+  }
 
-    parsed.year = Some(2002);
-    parsed.week_from_mon = Some(22);
-    parsed.weekday = Some(Weekday::Mon);
-    assert_eq!(NaiveDate::from_ymd_opt(2002, 6, 3).unwrap(), parsed.to_naive_date().unwrap());
+  /// Numeric and meridiem writes, including accepted values and rejected state changes.
+  type FieldWrites = (Vec<FieldWrite<i64>>, [FieldWrite<bool>; 3]);
 
-    parsed.year = Some(2001);
-    assert_eq!(NaiveDate::from_ymd_opt(2001, 5, 28).unwrap(), parsed.to_naive_date().unwrap());
+  #[test]
+  fn test_parsed_set_fields() -> crate::PredicateTest<FieldWrites> {
+    let mut writes = Vec::new();
+    let mut record = |fields: &mut Parsed, setter: super::NumericSetter, samples: &[(i64, crate::ParseResult<()>)]| {
+      writes.extend(
+        samples
+          .iter()
+          .map(|&(input, expected)| write_field(fields, setter, input, expected)),
+      );
+    };
+    let conflict = Err(IMPOSSIBLE);
+    let invalid = Err(OUT_OF_RANGE);
+    let mut calendar = Parsed::new();
+    record(&mut calendar, Parsed::set_year, &[
+      (1987, Ok(())),
+      (1986, conflict),
+      (1988, conflict),
+      (1987, Ok(())),
+    ]);
+    record(&mut calendar, Parsed::set_year_div_100, &[
+      (20, Ok(())),
+      (21, conflict),
+      (19, conflict),
+    ]);
+    record(&mut calendar, Parsed::set_year_mod_100, &[
+      (37, Ok(())),
+      (38, conflict),
+      (36, conflict),
+    ]);
+    let mut zero = Parsed::new();
+    let year_setters: [super::NumericSetter; 3] = [Parsed::set_year, Parsed::set_year_div_100, Parsed::set_year_mod_100];
+    for setter in year_setters {
+      record(&mut zero, setter, &[(0, Ok(()))]);
+    }
+    let mut ancient = Parsed::new();
+    record(&mut ancient, Parsed::set_year_div_100, &[(-1, invalid)]);
+    record(&mut ancient, Parsed::set_year_mod_100, &[(-1, invalid)]);
+    record(&mut ancient, Parsed::set_year, &[(-1, Ok(())), (-2, conflict), (0, conflict)]);
+    record(&mut Parsed::new(), Parsed::set_year_div_100, &[
+      (0x1_0000_0008, invalid),
+      (8, Ok(())),
+      (0x1_0000_0008, invalid),
+    ]);
+    record(&mut Parsed::new(), Parsed::set_isoyear_div_100, &[(99, Ok(()))]);
+    record(&mut Parsed::new(), Parsed::set_month, &[
+      (7, Ok(())),
+      (1, conflict),
+      (6, conflict),
+      (8, conflict),
+      (12, conflict),
+    ]);
+    record(&mut Parsed::new(), Parsed::set_month, &[(8, Ok(())), (0x1_0000_0008, invalid)]);
+    let mut noon = Parsed::new();
+    record(&mut noon, Parsed::set_hour, &[
+      (12, Ok(())),
+      (11, conflict),
+      (13, conflict),
+      (12, Ok(())),
+    ]);
+    let morning = write_field(&mut noon, Parsed::set_ampm, false, conflict);
+    let afternoon = write_field(&mut noon, Parsed::set_ampm, true, Ok(()));
+    record(&mut noon, Parsed::set_hour12, &[
+      (12, Ok(())),
+      (0, invalid),
+      (1, conflict),
+      (11, conflict),
+    ]);
+    let mut evening = Parsed::new();
+    let night = write_field(&mut evening, Parsed::set_ampm, true, Ok(()));
+    record(&mut evening, Parsed::set_hour12, &[(7, Ok(()))]);
+    record(&mut evening, Parsed::set_hour, &[(7, conflict), (18, conflict), (19, Ok(()))]);
+    record(&mut Parsed::new(), Parsed::set_timestamp, &[
+      (1_234_567_890, Ok(())),
+      (1_234_567_889, conflict),
+      (1_234_567_891, conflict),
+    ]);
+    strict_test_support::ensure_that(
+      (writes, [morning, afternoon, night]),
+      "repeated fields agree and rejected writes preserve all earlier components",
+      |observations| observations.0.iter().all(write_agrees) && observations.1.iter().all(write_agrees),
+    )
+    .map(drop)
+    .map_err(Box::new)
+  }
+
+  /// Full parser state before and after a setter, its argument, and both outcomes.
+  type FieldWrite<Input> = (Parsed, Input, Parsed, crate::ParseResult<()>, crate::ParseResult<()>);
+
+  /// Apply a setter once and retain the input, original state, and complete outcome.
+  fn write_field<Input: Copy>(
+    fields: &mut Parsed,
+    setter: fn(&mut Parsed, Input) -> crate::ParseResult<()>,
+    input: Input,
+    expected: crate::ParseResult<()>,
+  ) -> FieldWrite<Input> {
+    let before = *fields;
+    let result = setter(fields, input);
+    (before, input, *fields, result, expected)
+  }
+
+  /// Check the setter outcome and verify that a rejected write is atomic.
+  fn write_agrees<Input>(&(before, _, after, result, expected): &FieldWrite<Input>) -> bool {
+    result == expected && (result.is_ok() || before == after)
+  }
+
+  #[test]
+  fn test_parsed_set_range() -> crate::PredicateTest<Vec<FieldWrite<i64>>> {
+    let min_year = i64::from(i32::MIN);
+    let max_year = i64::from(i32::MAX);
+    let limits: &[(super::NumericSetter, i64, i64)] = &[
+      (Parsed::set_year, min_year, max_year),
+      (Parsed::set_year_div_100, 0, max_year),
+      (Parsed::set_year_mod_100, 0, 99),
+      (Parsed::set_isoyear, min_year, max_year),
+      (Parsed::set_isoyear_div_100, 0, max_year),
+      (Parsed::set_isoyear_mod_100, 0, 99),
+      (Parsed::set_quarter, 1, 4),
+      (Parsed::set_month, 1, 12),
+      (Parsed::set_week_from_sun, 0, 53),
+      (Parsed::set_week_from_mon, 0, 53),
+      (Parsed::set_isoweek, 1, 53),
+      (Parsed::set_ordinal, 1, 366),
+      (Parsed::set_day, 1, 31),
+      (Parsed::set_hour12, 1, 12),
+      (Parsed::set_hour, 0, 23),
+      (Parsed::set_minute, 0, 59),
+      (Parsed::set_second, 0, 60),
+      (Parsed::set_nanosecond, 0, 999_999_999),
+      (Parsed::set_timestamp, i64::MIN, i64::MAX),
+      (Parsed::set_offset, min_year, max_year),
+    ];
+    let mut observations = Vec::new();
+    for &(setter, first, last) in limits {
+      let boundaries = [
+        (first.checked_sub(1), Err(OUT_OF_RANGE)),
+        (Some(first), Ok(())),
+        (Some(last), Ok(())),
+        (last.checked_add(1), Err(OUT_OF_RANGE)),
+      ];
+      observations.extend(
+        boundaries
+          .into_iter()
+          .filter_map(|(number, expected)| number.map(|input| write_field(&mut Parsed::new(), setter, input, expected))),
+      );
+    }
+    strict_test_support::ensure_that(
+      observations,
+      "each field accepts both endpoints and rejects the adjacent inputs without mutation",
+      |rows| {
+        rows
+          .iter()
+          .all(|&(before, _, after, result, expected)| result == expected && (before != after) == result.is_ok())
+      },
+    )
+    .map(drop)
+    .map_err(Box::new)
+  }
+
+  /// Populate the supplied parser fields, leaving every other component unspecified.
+  macro_rules! fields {
+    ($($field:ident: $component:expr),* $(,)?) => { Parsed { $($field: Some($component),)* ..Parsed::new() } };
+  }
+
+  /// Parser input, original typed resolution, and independently expected coordinates or error.
+  type Resolution<Input, Reading, Coordinates> = (Input, crate::ParseResult<Reading>, crate::ParseResult<Coordinates>);
+  /// Keep the full failed case off the test's return stack.
+  type FailedResolution<Input, Reading, Coordinates> = Box<strict_test_support::PredicateFailure<Resolution<Input, Reading, Coordinates>>>;
+
+  /// Compare native fields and errors while retaining the complete parsing result.
+  fn check_resolution<Input, Reading: Copy, Coordinates: PartialEq>(
+    input: Input,
+    result: crate::ParseResult<Reading>,
+    expected: crate::ParseResult<Coordinates>,
+    project: impl FnOnce(Reading) -> Coordinates,
+  ) -> crate::CheckedSample<Resolution<Input, Reading, Coordinates>> {
+    strict_test_support::ensure_that(
+      (input, result, expected),
+      "parsed fields resolve to the specified components or exact failure",
+      |&(_, reading, ref wanted)| reading.map(project) == *wanted,
+    )
+    .map_err(Box::new)
+  }
+
+  /// Calendar coordinates independent of the packed date representation.
+  type Calendar = (i32, u32, u32);
+  /// Hour, minute, ordinary second and leap-aware nanosecond fraction.
+  type ClockFields = (u32, u32, u32, u32);
+  /// Parser fields and UTC displacement resolved against independent calendar and clock
+  /// coordinates.
+  type CivilResolution = Resolution<(i32, Parsed), crate::NaiveDateTime, (Calendar, ClockFields)>;
+
+  /// Read all three public calendar components for comparison with a known date.
+  fn calendar_fields(day: NaiveDate) -> Calendar {
+    (day.year(), day.month(), day.day())
+  }
+  /// Read the hour, minute and leap-aware seconds from a resolved time of day.
+  fn clock_fields(clock: NaiveTime) -> ClockFields {
+    use crate::Timelike as _;
+    (clock.hour(), clock.minute(), clock.second(), clock.nanosecond())
+  }
+
+  /// Parsed date fields and the independently expected calendar date.
+  type CalendarCase = (Parsed, crate::ParseResult<Calendar>);
+
+  /// Partial dates, two-digit years, and missing century information.
+  static PARTIAL_DATES: &[CalendarCase] = &[
+    (fields!(), Err(NOT_ENOUGH)),
+    (fields!(year: 1984), Err(NOT_ENOUGH)),
+    (fields!(year: 1984, month: 1), Err(NOT_ENOUGH)),
+    (fields!(year: 1984, month: 1, day: 2), Ok((1984, 1, 2))),
+    (fields!(year: 1984, day: 2), Err(NOT_ENOUGH)),
+    (fields!(year_div_100: 19), Err(NOT_ENOUGH)),
+    (fields!(year_div_100: 19, year_mod_100: 84), Err(NOT_ENOUGH)),
+    (fields!(year_div_100: 19, year_mod_100: 84, month: 1), Err(NOT_ENOUGH)),
+    (fields!(year_div_100: 19, year_mod_100: 84, month: 1, day: 2), Ok((1984, 1, 2))),
+    (fields!(year_div_100: 19, year_mod_100: 84, day: 2), Err(NOT_ENOUGH)),
+    (fields!(year_div_100: 19, month: 1, day: 2), Err(NOT_ENOUGH)),
+    (fields!(year_mod_100: 70, month: 1, day: 2), Ok((1970, 1, 2))),
+    (fields!(year_mod_100: 69, month: 1, day: 2), Ok((2069, 1, 2))),
+    (fields!(year_div_100: 19, year_mod_100: 84, month: 2, day: 29), Ok((1984, 2, 29))),
+    (fields!(year_div_100: 19, year_mod_100: 83, month: 2, day: 29), Err(OUT_OF_RANGE)),
+    (fields!(year_div_100: 19, year_mod_100: 83, month: 13, day: 1), Err(OUT_OF_RANGE)),
+    (fields!(year_div_100: 19, year_mod_100: 83, month: 12, day: 31), Ok((1983, 12, 31))),
+    (fields!(year_div_100: 19, year_mod_100: 83, month: 12, day: 32), Err(OUT_OF_RANGE)),
+    (fields!(year_div_100: 19, year_mod_100: 83, month: 12, day: 0), Err(OUT_OF_RANGE)),
+    (fields!(year_div_100: 19, year_mod_100: 100, month: 1, day: 1), Err(OUT_OF_RANGE)),
+    (fields!(year_div_100: 19, year_mod_100: -1, month: 1, day: 1), Err(OUT_OF_RANGE)),
+    (fields!(year_div_100: 0, year_mod_100: 0, month: 1, day: 1), Ok((0, 1, 1))),
+    (fields!(year_div_100: -1, year_mod_100: 42, month: 1, day: 1), Err(IMPOSSIBLE)),
+  ];
+
+  /// Consistent and conflicting Gregorian, ordinal and ISO week coordinates.
+  static REDUNDANT_DATES: &[CalendarCase] = &[
+    (fields!(year: 1984, year_div_100: 19, month: 1, day: 1), Ok((1984, 1, 1))),
+    (fields!(year: 1984, year_div_100: 20, month: 1, day: 1), Err(IMPOSSIBLE)),
+    (fields!(year: 1984, year_mod_100: 84, month: 1, day: 1), Ok((1984, 1, 1))),
+    (fields!(year: 1984, year_mod_100: 83, month: 1, day: 1), Err(IMPOSSIBLE)),
+    (
+      fields!(year: 1984, year_div_100: 19, year_mod_100: 84, month: 1, day: 1),
+      Ok((1984, 1, 1)),
+    ),
+    (
+      fields!(year: 1984, year_div_100: 18, year_mod_100: 94, month: 1, day: 1),
+      Err(IMPOSSIBLE),
+    ),
+    (
+      fields!(year: 1984, year_div_100: 18, year_mod_100: 184, month: 1, day: 1),
+      Err(OUT_OF_RANGE),
+    ),
+    (
+      fields!(year: -1, year_div_100: 0, year_mod_100: -1, month: 1, day: 1),
+      Err(OUT_OF_RANGE),
+    ),
+    (
+      fields!(year: -1, year_div_100: -1, year_mod_100: 99, month: 1, day: 1),
+      Err(IMPOSSIBLE),
+    ),
+    (fields!(year: -1, year_div_100: 0, month: 1, day: 1), Err(IMPOSSIBLE)),
+    (fields!(year: -1, year_mod_100: 99, month: 1, day: 1), Err(IMPOSSIBLE)),
+    (fields!(year: 2000, quarter: 1), Err(NOT_ENOUGH)),
+    (fields!(year: 2000, quarter: 1, month: 1, day: 1), Ok((2000, 1, 1))),
+    (fields!(year: 2000, quarter: 2, month: 4, day: 1), Ok((2000, 4, 1))),
+    (fields!(year: 2000, quarter: 3, month: 7, day: 1), Ok((2000, 7, 1))),
+    (fields!(year: 2000, quarter: 4, month: 10, day: 1), Ok((2000, 10, 1))),
+    (fields!(year: 2000, quarter: 2, month: 3, day: 31), Err(IMPOSSIBLE)),
+    (fields!(year: 2000, quarter: 4, month: 3, day: 31), Err(IMPOSSIBLE)),
+    (fields!(year: 2000, week_from_mon: 0), Err(NOT_ENOUGH)),
+    (fields!(year: 2000, week_from_sun: 0), Err(NOT_ENOUGH)),
+    (fields!(year: 2000, weekday: Sun), Err(NOT_ENOUGH)),
+    (fields!(year: 2000, week_from_mon: 0, weekday: Fri), Err(IMPOSSIBLE)),
+    (fields!(year: 2000, week_from_sun: 0, weekday: Fri), Err(IMPOSSIBLE)),
+    (fields!(year: 2000, week_from_mon: 0, weekday: Sat), Ok((2000, 1, 1))),
+    (fields!(year: 2000, week_from_sun: 0, weekday: Sat), Ok((2000, 1, 1))),
+    (fields!(year: 2000, week_from_mon: 0, weekday: Sun), Ok((2000, 1, 2))),
+    (fields!(year: 2000, week_from_sun: 1, weekday: Sun), Ok((2000, 1, 2))),
+    (fields!(year: 2000, week_from_mon: 1, weekday: Mon), Ok((2000, 1, 3))),
+    (fields!(year: 2000, week_from_sun: 1, weekday: Mon), Ok((2000, 1, 3))),
+    (fields!(year: 2000, week_from_mon: 1, weekday: Sat), Ok((2000, 1, 8))),
+    (fields!(year: 2000, week_from_sun: 1, weekday: Sat), Ok((2000, 1, 8))),
+    (fields!(year: 2000, week_from_mon: 1, weekday: Sun), Ok((2000, 1, 9))),
+    (fields!(year: 2000, week_from_sun: 2, weekday: Sun), Ok((2000, 1, 9))),
+    (fields!(year: 2000, week_from_mon: 2, weekday: Mon), Ok((2000, 1, 10))),
+    (fields!(year: 2000, week_from_sun: 52, weekday: Sat), Ok((2000, 12, 30))),
+    (fields!(year: 2000, week_from_sun: 53, weekday: Sun), Ok((2000, 12, 31))),
+    (fields!(year: 2000, week_from_sun: 53, weekday: Mon), Err(IMPOSSIBLE)),
+    (fields!(year: 2000, week_from_sun: u32::MAX, weekday: Mon), Err(OUT_OF_RANGE)),
+    (fields!(year: 2006, week_from_sun: 0, weekday: Sat), Err(IMPOSSIBLE)),
+    (fields!(year: 2006, week_from_sun: 1, weekday: Sun), Ok((2006, 1, 1))),
+    (
+      fields!(year: 2000, week_from_mon: 1, week_from_sun: 1, weekday: Sat),
+      Ok((2000, 1, 8)),
+    ),
+    (
+      fields!(year: 2000, week_from_mon: 1, week_from_sun: 2, weekday: Sun),
+      Ok((2000, 1, 9)),
+    ),
+    (
+      fields!(year: 2000, week_from_mon: 1, week_from_sun: 1, weekday: Sun),
+      Err(IMPOSSIBLE),
+    ),
+    (
+      fields!(year: 2000, week_from_mon: 2, week_from_sun: 2, weekday: Sun),
+      Err(IMPOSSIBLE),
+    ),
+    (fields!(isoyear: 2004, isoweek: 53), Err(NOT_ENOUGH)),
+    (fields!(isoyear: 2004, isoweek: 53, weekday: Fri), Ok((2004, 12, 31))),
+    (fields!(isoyear: 2004, isoweek: 53, weekday: Sat), Ok((2005, 1, 1))),
+    (fields!(isoyear: 2004, isoweek: u32::MAX, weekday: Sat), Err(OUT_OF_RANGE)),
+    (fields!(isoyear: 2005, isoweek: 0, weekday: Thu), Err(OUT_OF_RANGE)),
+    (fields!(isoyear: 2005, isoweek: 5, weekday: Thu), Ok((2005, 2, 3))),
+    (fields!(isoyear: 2005, weekday: Thu), Err(NOT_ENOUGH)),
+    (fields!(ordinal: 123), Err(NOT_ENOUGH)),
+    (fields!(year: 2000, ordinal: 0), Err(OUT_OF_RANGE)),
+    (fields!(year: 2000, ordinal: 1), Ok((2000, 1, 1))),
+    (fields!(year: 2000, ordinal: 60), Ok((2000, 2, 29))),
+    (fields!(year: 2000, ordinal: 61), Ok((2000, 3, 1))),
+    (fields!(year: 2000, ordinal: 366), Ok((2000, 12, 31))),
+    (fields!(year: 2000, ordinal: 367), Err(OUT_OF_RANGE)),
+    (fields!(year: 2000, ordinal: u32::MAX), Err(OUT_OF_RANGE)),
+    (fields!(year: 2100, ordinal: 0), Err(OUT_OF_RANGE)),
+    (fields!(year: 2100, ordinal: 1), Ok((2100, 1, 1))),
+    (fields!(year: 2100, ordinal: 59), Ok((2100, 2, 28))),
+    (fields!(year: 2100, ordinal: 60), Ok((2100, 3, 1))),
+    (fields!(year: 2100, ordinal: 365), Ok((2100, 12, 31))),
+    (fields!(year: 2100, ordinal: 366), Err(OUT_OF_RANGE)),
+    (fields!(year: 2100, ordinal: u32::MAX), Err(OUT_OF_RANGE)),
+    (
+      fields!(year: 2014, month: 12, day: 31, ordinal: 365, isoyear: 2015, isoweek: 1,
+                          week_from_sun: 52, week_from_mon: 52, weekday: Wed),
+      Ok((2014, 12, 31)),
+    ),
+    (
+      fields!(year: 2014, month: 12, ordinal: 365, isoyear: 2015, isoweek: 1,
+                          week_from_sun: 52, week_from_mon: 52),
+      Ok((2014, 12, 31)),
+    ),
+    (
+      fields!(year: 2014, month: 12, day: 31, ordinal: 365, isoyear: 2014, isoweek: 53,
+                          week_from_sun: 52, week_from_mon: 52, weekday: Wed),
+      Err(IMPOSSIBLE),
+    ),
+    (
+      fields!(year: 2012, isoyear: 2015, isoweek: 1,
+                          week_from_sun: 52, week_from_mon: 52),
+      Err(NOT_ENOUGH),
+    ),
+    (fields!(year_div_100: 20, isoyear_mod_100: 15, ordinal: 366), Err(NOT_ENOUGH)),
+  ];
+
+  #[test]
+  fn test_parsed_to_naive_date() -> Result<(), FailedResolution<Parsed, NaiveDate, Calendar>> {
+    let max_year = NaiveDate::MAX.year();
+    let following_year = max_year.saturating_add(1);
+    let limits: [CalendarCase; 2] = [
+      (
+        fields!(year_div_100: max_year.div_euclid(100),
+                          year_mod_100: max_year.rem_euclid(100), month: 1, day: 1),
+        Ok((max_year, 1, 1)),
+      ),
+      (
+        fields!(year_div_100: following_year.div_euclid(100),
+                          year_mod_100: following_year.rem_euclid(100), month: 1, day: 1),
+        Err(OUT_OF_RANGE),
+      ),
+    ];
+    PARTIAL_DATES
+      .iter()
+      .chain(&limits)
+      .chain(REDUNDANT_DATES)
+      .copied()
+      .try_for_each(|(input, expected)| check_resolution(input, input.resolve_naive_date(), expected, calendar_fields).map(drop))
+  }
+
+  #[test]
+  fn test_parsed_to_naive_time() -> Result<(), FailedResolution<Parsed, NaiveTime, ClockFields>> {
+    let hmsn = |hour, minute, second, nanos| Ok((hour, minute, second, nanos));
+    let hms = |hour, minute, second| hmsn(hour, minute, second, 0);
+    let cases = [
+      (fields!(), Err(NOT_ENOUGH)),
+      (fields!(hour_div_12: 0), Err(NOT_ENOUGH)),
+      (fields!(hour_div_12: 0, hour_mod_12: 1), Err(NOT_ENOUGH)),
+      (fields!(hour_div_12: 0, hour_mod_12: 1, minute: 23), hms(1, 23, 0)),
+      (fields!(hour_div_12: 0, hour_mod_12: 1, minute: 23, second: 45), hms(1, 23, 45)),
+      (
+        fields!(hour_div_12: 0, hour_mod_12: 1, minute: 23, second: 45,
+                          nanosecond: 678_901_234),
+        hmsn(1, 23, 45, 678_901_234),
+      ),
+      (fields!(hour_div_12: 1, hour_mod_12: 11, minute: 45, second: 6), hms(23, 45, 6)),
+      (fields!(hour_mod_12: 1, minute: 23), Err(NOT_ENOUGH)),
+      (
+        fields!(hour_div_12: 0, hour_mod_12: 1, minute: 23, nanosecond: 456_789_012),
+        Err(NOT_ENOUGH),
+      ),
+      (fields!(hour_div_12: 2, hour_mod_12: 0, minute: 0), Err(OUT_OF_RANGE)),
+      (fields!(hour_div_12: 1, hour_mod_12: 12, minute: 0), Err(OUT_OF_RANGE)),
+      (fields!(hour_div_12: 0, hour_mod_12: 1, minute: 60), Err(OUT_OF_RANGE)),
+      (fields!(hour_div_12: 0, hour_mod_12: 1, minute: 23, second: 61), Err(OUT_OF_RANGE)),
+      (
+        fields!(hour_div_12: 0, hour_mod_12: 1, minute: 23, second: 34,
+                          nanosecond: 1_000_000_000),
+        Err(OUT_OF_RANGE),
+      ),
+      (
+        fields!(hour_div_12: 0, hour_mod_12: 1, minute: 23, second: 60),
+        hmsn(1, 23, 59, 1_000_000_000),
+      ),
+      (
+        fields!(hour_div_12: 0, hour_mod_12: 1, minute: 23, second: 60,
+                          nanosecond: 999_999_999),
+        hmsn(1, 23, 59, 1_999_999_999),
+      ),
+    ];
+    cases
+      .into_iter()
+      .try_for_each(|(input, expected)| check_resolution(input, input.resolve_naive_time(), expected, clock_fields).map(drop))
+  }
+
+  /// Offset, parsed fields and independent local calendar and clock coordinates.
+  type CivilCase = ((i32, Parsed), crate::ParseResult<(Calendar, ClockFields)>);
+
+  /// The same local reading spelled with redundant Gregorian, ISO week, and clock fields.
+  /// Compare a matching UTC timestamp, a conflicting one, and a matching timestamp east of UTC.
+  const YEAR_END_READING: Parsed = fields!(
+    year: 2014, year_div_100: 20, year_mod_100: 14, month: 12, day: 31,
+    ordinal: 365, isoyear: 2015, isoyear_div_100: 20, isoyear_mod_100: 15,
+    isoweek: 1, week_from_sun: 52, week_from_mon: 52, weekday: Wed,
+    hour_div_12: 0, hour_mod_12: 4, minute: 26, second: 40, nanosecond: 12_345_678
+  );
+
+  /// Ordinary timestamps and explicit or inferred clock fields.
+  static CIVIL_FIELDS: &[CivilCase] = &[
+    ((0, fields!()), Err(NOT_ENOUGH)),
+    (
+      (
+        0,
+        fields!(year: 2015, month: 1, day: 30,
+                          hour_div_12: 1, hour_mod_12: 2, minute: 38),
+      ),
+      Ok(((2015, 1, 30), (14, 38, 0, 0))),
+    ),
+    (
+      (
+        0,
+        fields!(year: 1997, month: 1, day: 30,
+                          hour_div_12: 1, hour_mod_12: 2, minute: 38, second: 5),
+      ),
+      Ok(((1997, 1, 30), (14, 38, 5, 0))),
+    ),
+    (
+      (
+        0,
+        fields!(year: 2012, ordinal: 34, hour_div_12: 0, hour_mod_12: 5,
+                          minute: 6, second: 7, nanosecond: 890_123_456),
+      ),
+      Ok(((2012, 2, 3), (5, 6, 7, 890_123_456))),
+    ),
+    ((0, fields!(timestamp: 0)), Ok(((1970, 1, 1), (0, 0, 0, 0)))),
+    ((0, fields!(timestamp: 1, nanosecond: 0)), Ok(((1970, 1, 1), (0, 0, 1, 0)))),
+    ((0, fields!(timestamp: 1, nanosecond: 1)), Ok(((1970, 1, 1), (0, 0, 1, 1)))),
+    ((0, fields!(timestamp: 1_420_000_000)), Ok(((2014, 12, 31), (4, 26, 40, 0)))),
+    ((0, fields!(timestamp: -0x1_0000_0000)), Ok(((1833, 11, 24), (17, 31, 44, 0)))),
+    (
+      (0, Parsed {
+        timestamp: Some(1_420_000_000),
+        ..YEAR_END_READING
+      }),
+      Ok(((2014, 12, 31), (4, 26, 40, 12_345_678))),
+    ),
+    (
+      (0, Parsed {
+        timestamp: Some(1_419_999_999),
+        ..YEAR_END_READING
+      }),
+      Err(IMPOSSIBLE),
+    ),
+    (
+      (32_400, Parsed {
+        timestamp: Some(1_419_967_600),
+        ..YEAR_END_READING
+      }),
+      Ok(((2014, 12, 31), (4, 26, 40, 12_345_678))),
+    ),
+  ];
+
+  /// Keep the civil minute fixed at 2012-06-30 23:59 while varying the second and its
+  /// Unix timestamp. The leap second can use either adjacent Unix timestamp.
+  const fn june_2012_leap_minute(second: u32, timestamp: i64) -> Parsed {
+    fields!(year: 2012, ordinal: 182, hour_div_12: 1, hour_mod_12: 11,
+      minute: 59, second: second, timestamp: timestamp)
+  }
+
+  /// Leap-second timestamps and conflicting calendar or clock fields.
+  static LEAP_AND_CONFLICTING_SECONDS: &[CivilCase] = &[
+    ((0, fields!(second: 59, timestamp: 1_341_100_798)), Err(IMPOSSIBLE)),
+    (
+      (0, fields!(second: 59, timestamp: 1_341_100_799)),
+      Ok(((2012, 6, 30), (23, 59, 59, 0))),
+    ),
+    ((0, fields!(second: 59, timestamp: 1_341_100_800)), Err(IMPOSSIBLE)),
+    (
+      (0, fields!(second: 60, timestamp: 1_341_100_799)),
+      Ok(((2012, 6, 30), (23, 59, 59, 1_000_000_000))),
+    ),
+    (
+      (0, fields!(second: 60, timestamp: 1_341_100_800)),
+      Ok(((2012, 6, 30), (23, 59, 59, 1_000_000_000))),
+    ),
+    ((0, fields!(second: 0, timestamp: 1_341_100_800)), Ok(((2012, 7, 1), (0, 0, 0, 0)))),
+    ((0, fields!(second: 1, timestamp: 1_341_100_800)), Err(IMPOSSIBLE)),
+    ((0, fields!(second: 60, timestamp: 1_341_100_801)), Err(IMPOSSIBLE)),
+    ((0, june_2012_leap_minute(59, 1_341_100_798)), Err(IMPOSSIBLE)),
+    ((0, june_2012_leap_minute(59, 1_341_100_799)), Ok(((2012, 6, 30), (23, 59, 59, 0)))),
+    ((0, june_2012_leap_minute(59, 1_341_100_800)), Err(IMPOSSIBLE)),
+    (
+      (0, june_2012_leap_minute(60, 1_341_100_799)),
+      Ok(((2012, 6, 30), (23, 59, 59, 1_000_000_000))),
+    ),
+    (
+      (0, june_2012_leap_minute(60, 1_341_100_800)),
+      Ok(((2012, 6, 30), (23, 59, 59, 1_000_000_000))),
+    ),
+    (
+      (
+        0,
+        fields!(year: 2012, ordinal: 183, hour_div_12: 0, hour_mod_12: 0,
+                          minute: 0, second: 0, timestamp: 1_341_100_800),
+      ),
+      Ok(((2012, 7, 1), (0, 0, 0, 0))),
+    ),
+    (
+      (
+        0,
+        fields!(year: 2012, ordinal: 183, hour_div_12: 0, hour_mod_12: 0,
+                          minute: 0, second: 1, timestamp: 1_341_100_800),
+      ),
+      Err(IMPOSSIBLE),
+    ),
+    ((0, june_2012_leap_minute(60, 1_341_100_801)), Err(IMPOSSIBLE)),
+    (
+      (
+        0,
+        fields!(year: 2015, month: 1, day: 20, weekday: Tue,
+                          hour_div_12: 2, hour_mod_12: 1, minute: 35, second: 20),
+      ),
+      Err(OUT_OF_RANGE),
+    ),
+  ];
+
+  #[test]
+  fn test_parsed_to_naive_datetime_with_offset() -> crate::PredicateTest<CivilResolution> {
+    let limits: [CivilCase; 3] = [
+      (
+        (0, fields!(timestamp: crate::NaiveDateTime::MIN.and_utc().timestamp())),
+        Ok(((NaiveDate::MIN.year(), 1, 1), (0, 0, 0, 0))),
+      ),
+      ((0, fields!(timestamp: -62_167_219_200)), Ok(((0, 1, 1), (0, 0, 0, 0)))),
+      (
+        (0, fields!(timestamp: crate::NaiveDateTime::MAX.and_utc().timestamp())),
+        Ok(((NaiveDate::MAX.year(), 12, 31), (23, 59, 59, 0))),
+      ),
+    ];
+    CIVIL_FIELDS
+      .iter()
+      .chain(&limits)
+      .chain(LEAP_AND_CONFLICTING_SECONDS)
+      .copied()
+      .try_for_each(|((offset, fields), expected)| {
+        check_resolution(
+          (offset, fields),
+          fields.resolve_naive_datetime_with_offset(offset),
+          expected,
+          |instant| (calendar_fields(instant.date()), clock_fields(instant.time())),
+        )
+        .map(drop)
+      })
+  }
+
+  #[test]
+  fn test_parsed_to_datetime() -> crate::PredicateTest<FixedReading> {
+    let morning = Parsed {
+      year: Some(2014),
+      ordinal: Some(365),
+      hour_div_12: Some(0),
+      hour_mod_12: Some(4),
+      minute: Some(26),
+      second: Some(40),
+      nanosecond: Some(12_345_678),
+      ..Parsed::new()
+    };
+    let cases = [
+      (
+        Parsed {
+          offset: Some(0),
+          ..Parsed::new()
+        },
+        Err(NOT_ENOUGH),
+      ),
+      (morning, Err(NOT_ENOUGH)),
+      (
+        Parsed {
+          offset: Some(0),
+          ..morning
+        },
+        Ok((4, 26, 40, 0)),
+      ),
+      (
+        Parsed {
+          hour_div_12: Some(1),
+          hour_mod_12: Some(1),
+          offset: Some(32_400),
+          ..morning
+        },
+        Ok((13, 26, 40, 32_400)),
+      ),
+      (
+        Parsed {
+          hour_mod_12: Some(1),
+          minute: Some(42),
+          second: Some(4),
+          offset: Some(-9_876),
+          ..morning
+        },
+        Ok((1, 42, 4, -9_876)),
+      ),
+      (
+        Parsed {
+          year: Some(2015),
+          ordinal: Some(1),
+          offset: Some(86_400),
+          ..morning
+        },
+        Err(OUT_OF_RANGE),
+      ),
+    ];
+    cases.into_iter().try_for_each(|(fields, expected)| {
+      strict_test_support::ensure_that(
+        (fields, fields.resolve_datetime(), expected),
+        "offset, wall fields and failure reason agree",
+        |&(_, ref result, desired)| match (result.as_ref(), desired) {
+          (Ok(instant), Ok((hour, minute, second, seconds))) => {
+            let wall = NaiveDate::from_ymd_opt(2014, 12, 31).and_then(|day| day.and_hms_nano_opt(hour, minute, second, 12_345_678));
+            instant.naive_local() == wall && instant.offset().local_minus_utc() == seconds
+          }
+          (Err(actual), Err(wanted)) => *actual == wanted,
+          _ => false,
+        },
+      )
+      .map(drop)
+      .map_err(Box::new)
+    })
+  }
+
+  /// Parsed fields, actual mapping and the expected wall clock and offset.
+  type FixedReading = (
+    Parsed,
+    crate::ParseResult<crate::DateTime<FixedOffset>>,
+    crate::ParseResult<(u32, u32, u32, i32)>,
+  );
+
+  #[test]
+  fn test_parsed_to_datetime_with_timezone() -> crate::PredicateTest<Option<Vec<ZonedReading>>> {
+    let wall = Parsed {
+      year: Some(2014),
+      ordinal: Some(365),
+      minute: Some(26),
+      second: Some(40),
+      nanosecond: Some(12_345_678),
+      ..Parsed::new()
+    };
+    let samples = FixedOffset::east_opt(32_400).map(|east| {
+      [
+        (
+          Parsed {
+            hour_div_12: Some(0),
+            hour_mod_12: Some(4),
+            offset: Some(0),
+            ..wall
+          },
+          true,
+          12_345_678,
+        ),
+        (
+          Parsed {
+            hour_div_12: Some(1),
+            hour_mod_12: Some(1),
+            offset: Some(32_400),
+            ..wall
+          },
+          false,
+          12_345_678,
+        ),
+        (
+          Parsed {
+            timestamp: Some(1_420_000_000),
+            offset: Some(0),
+            ..Parsed::new()
+          },
+          true,
+          0,
+        ),
+        (
+          Parsed {
+            timestamp: Some(1_420_000_000),
+            offset: Some(32_400),
+            ..Parsed::new()
+          },
+          false,
+          0,
+        ),
+      ]
+      .into_iter()
+      .map(|(fields, in_utc, nanos)| {
+        (
+          fields,
+          in_utc,
+          nanos,
+          fields.resolve_datetime_with_timezone(&Utc),
+          fields.resolve_datetime_with_timezone(&east),
+        )
+      })
+      .collect::<Vec<_>>()
+    });
+    let matches_zone = |&(_, in_utc, nanos, ref utc, ref fixed): &ZonedReading| {
+      let expected = crate::DateTime::from_timestamp(1_420_000_000, nanos);
+      let conflict = crate::ZonedParseError::Fields(IMPOSSIBLE);
+      if in_utc {
+        utc.as_ref().is_ok_and(|instant| Some(*instant) == expected) && fixed.as_ref().err() == Some(&conflict)
+      } else {
+        utc.as_ref().err() == Some(&conflict)
+          && fixed
+            .as_ref()
+            .is_ok_and(|instant| Some(instant.to_utc()) == expected && instant.offset().local_minus_utc() == 32_400)
+      }
+    };
+    strict_test_support::ensure_that(
+      samples,
+      "parsed offsets must agree with the given timezone at both calendar and timestamp inputs",
+      |readings: &Option<Vec<ZonedReading>>| readings.as_ref().is_some_and(|rows| rows.iter().all(matches_zone)),
+    )
+    .map(drop)
+    .map_err(Box::new)
+  }
+
+  /// Both supplied timezone resolutions for the same calendar fields or Unix timestamp.
+  type ZonedReading = (Parsed, bool, u32, CertainZone<Utc>, CertainZone<FixedOffset>);
+
+  /// Original fields and the result of resolving them under partial timezone rules.
+  type PartialZone = (
+    Parsed,
+    Result<crate::DateTime<EpochRules>, crate::ZonedParseError<RulesUnavailable>>,
+  );
+
+  #[test]
+  fn distinguishes_field_errors_from_unavailable_utc_offsets() -> crate::PredicateTest<[PartialZone; 4]> {
+    let rules = EpochRules::default();
+    let rows = [Some(0), Some(1), Some(i64::MAX), None].map(|timestamp| {
+      let fields = Parsed {
+        timestamp,
+        ..Parsed::new()
+      };
+      let result = fields.resolve_datetime_with_timezone(&rules);
+      (fields, result)
+    });
+    strict_test_support::ensure_that(rows, "parsing preserves UTC source errors independently of malformed or incomplete fields", |&[(_, ref epoch), (_, ref missing), (_, ref large), (_, ref empty)]| {
+      epoch.as_ref().is_ok_and(|clock| *clock == crate::DateTime::UNIX_EPOCH)
+        && matches!(*missing, Err(crate::ZonedParseError::Offset { instant, source: RulesUnavailable(requested) }) if instant.timestamp() == 1 && instant.naive_utc() == requested)
+        && large == &Err(crate::ZonedParseError::Fields(OUT_OF_RANGE))
+        && empty == &Err(crate::ZonedParseError::Fields(NOT_ENOUGH))
+    }).map(drop).map_err(Box::new)
+  }
+
+  /// A parse error and the original typed cause exposed by the standard error interface.
+  #[cfg(any(feature = "std", feature = "core-error"))]
+  type ReportedCause = (
+    crate::ZonedParseError<RulesUnavailable>,
+    Option<RulesUnavailable>,
+    Option<crate::ParseError>,
+  );
+
+  #[cfg(any(feature = "std", feature = "core-error"))]
+  #[test]
+  fn zoned_errors_expose_the_native_causes_to_error_consumers() -> crate::ComparisonTest<[ReportedCause; 2]> {
+    use core::error::Error as _;
+
+    use crate::ZonedParseError;
+
+    let instant = crate::DateTime::from_timestamp_nanos(1);
+    let unavailable = RulesUnavailable(instant.naive_utc());
+    let offset = ZonedParseError::Offset {
+      instant,
+      source: unavailable,
+    };
+    let inconsistent = ZonedParseError::Fields(IMPOSSIBLE);
+    let reported = [offset, inconsistent].map(|failure| {
+      let cause = failure.source();
+      (
+        failure,
+        cause.and_then(|source| source.downcast_ref::<RulesUnavailable>()).copied(),
+        cause.and_then(|source| source.downcast_ref::<crate::ParseError>()).copied(),
+      )
+    });
+    strict_test_support::ensure_eq(
+      reported,
+      [(offset, Some(unavailable), None), (inconsistent, None, Some(IMPOSSIBLE))],
+      "zone lookup failures and inconsistent fields keep their respective typed causes",
+    )
+    .map(drop)
+    .map_err(Box::new)
+  }
+
+  #[test]
+  fn monday_based_week_22_resolves_on_either_side_of_june() -> Result<(), FailedResolution<Parsed, NaiveDate, Calendar>> {
+    [(2002, 6, 3), (2001, 5, 28)].into_iter().try_for_each(|expected| {
+      let input = fields!(year: expected.0, week_from_mon: 22, weekday: Mon);
+      check_resolution(input, input.resolve_naive_date(), Ok(expected), calendar_fields).map(drop)
+    })
   }
 }

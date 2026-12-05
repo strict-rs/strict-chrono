@@ -9,196 +9,245 @@
 // except according to those terms.
 
 use std::cell::RefCell;
-use std::collections::hash_map;
 use std::env;
 use std::fs;
-use std::hash::Hasher;
 use std::time::SystemTime;
 
-use super::FixedOffset;
-use super::NaiveDateTime;
 use super::tz_info::TimeZone;
+use crate::FixedOffset;
 use crate::MappedLocalTime;
+use crate::NaiveDateTime;
 
-pub(super) fn offset_from_utc_datetime(utc: &NaiveDateTime) -> MappedLocalTime<FixedOffset> {
-  offset(utc, false)
+/// Read the system offset for a UTC instant.
+#[allow(
+  clippy::single_call_fn,
+  reason = "provides the Unix backend's instant-to-offset boundary using the thread's cached timezone"
+)]
+pub(super) fn offset_from_utc_datetime(utc: NaiveDateTime) -> MappedLocalTime<FixedOffset> {
+  with_zone(|rules| {
+    rules
+      .find_local_time_type(utc.and_utc().timestamp())
+      .ok()
+      .and_then(|selected| FixedOffset::east_opt(selected.offset()))
+      .map_or(MappedLocalTime::None, MappedLocalTime::Single)
+  })
 }
 
-pub(super) fn offset_from_local_datetime(local: &NaiveDateTime) -> MappedLocalTime<FixedOffset> {
-  offset(local, true)
+/// Preserve both possible offsets when a local wall-clock reading is ambiguous.
+#[allow(
+  clippy::single_call_fn,
+  reason = "provides the Unix backend's wall-time lookup and preserves both offsets for a fold"
+)]
+pub(super) fn offset_from_local_datetime(local: NaiveDateTime) -> MappedLocalTime<FixedOffset> {
+  with_zone(|rules| {
+    rules
+      .find_local_time_type_from_local(local)
+      .map_or(MappedLocalTime::None, |resolved| {
+        resolved.and_then(|selected| FixedOffset::east_opt(selected.offset()))
+      })
+  })
 }
 
-fn offset(d: &NaiveDateTime, local: bool) -> MappedLocalTime<FixedOffset> {
-  TZ_INFO.with(|maybe_cache| maybe_cache.borrow_mut().get_or_insert_with(Cache::default).offset(*d, local))
-}
-
-// we have to store the `Cache` in an option as it can't
-// be initialized in a static context.
 thread_local! {
-    static TZ_INFO: RefCell<Option<Cache>> = Default::default();
+  /// Each thread loads the system rules on its first lookup, after it can read the environment
+  /// and filesystem. The empty slot stands for rules that have yet to be loaded.
+  static TZ_INFO: RefCell<Option<Cache>> = const { RefCell::new(None) };
 }
 
+/// Resolve a local or UTC reading with the thread's current rules.
+fn with_zone(resolve: impl FnOnce(&TimeZone) -> MappedLocalTime<FixedOffset>) -> MappedLocalTime<FixedOffset> {
+  TZ_INFO
+    .try_with(|storage| {
+      let Ok(mut slot) = storage.try_borrow_mut() else {
+        return MappedLocalTime::None;
+      };
+      // The clock only throttles metadata checks. A known calendar reading can still be resolved
+      // when acquisition fails.
+      let sample = strict_system_clock::now().ok();
+      let cache = match *slot {
+        Some(ref mut existing) => {
+          existing.refresh(sample);
+          existing
+        }
+        None => slot.insert(Cache::load(sample)),
+      };
+      resolve(&cache.zone)
+    })
+    .unwrap_or(MappedLocalTime::None)
+}
+
+/// The setting which selected the cached timezone.
+#[derive(Debug, Eq, PartialEq)]
 enum Source {
-  LocalTime { mtime: SystemTime },
-  Environment { hash: u64 },
+  /// Complete environment setting, including a POSIX rule string if supplied.
+  Environment(String),
+  /// Last modification of the system localtime link, when the OS provides it.
+  LocalTime(Option<SystemTime>),
 }
 
 impl Source {
-  fn new(env_tz: Option<&str>) -> Source {
-    match env_tz {
-      Some(tz) => {
-        let mut hasher = hash_map::DefaultHasher::new();
-        hasher.write(tz.as_bytes());
-        let hash = hasher.finish();
-        Source::Environment {
-          hash,
-        }
-      }
-      None => match fs::symlink_metadata("/etc/localtime") {
-        Ok(data) => Source::LocalTime {
-          // we have to pick a sensible default when the mtime fails
-          // by picking SystemTime::now() we raise the probability of
-          // the cache being invalidated if/when the mtime starts working
-          mtime: data.modified().unwrap_or_else(|_| SystemTime::now()),
-        },
-        Err(_) => {
-          // as above, now() should be a better default than some constant
-          // TODO: see if we can improve caching in the case where the fallback is a valid timezone
-          Source::LocalTime {
-            mtime: SystemTime::now()
-          }
-        }
+  /// Prefer an explicit process timezone over the system localtime file.
+  fn current() -> Self {
+    env::var("TZ").map_or_else(
+      |_| {
+        Self::LocalTime(
+          fs::symlink_metadata("/etc/localtime")
+            .and_then(|metadata| metadata.modified())
+            .ok(),
+        )
       },
-    }
+      Self::Environment,
+    )
+  }
+
+  /// Reload when switching between the environment and the system file, when the `TZ` value
+  /// changes, or when the file's modification time changes.
+  ///
+  /// If the modification time is unavailable, retry the source on the next check. An unchanged
+  /// missing timestamp cannot show that a file or the fallback rule is still current.
+  fn needs_reload(&self, previous: &Self) -> bool {
+    matches!(self, Self::LocalTime(None)) || self != previous
+  }
+
+  /// Read the selected rules. If they are unavailable, try the system timezone name through the
+  /// IANA database and use UTC only when neither source yields a rule.
+  fn load(&self) -> TimeZone {
+    let setting = match *self {
+      Self::Environment(ref name) => Some(name.as_str()),
+      Self::LocalTime(_) => None,
+    };
+    TimeZone::local(setting)
+      .ok()
+      .or_else(fallback_timezone)
+      .unwrap_or_else(TimeZone::utc)
   }
 }
 
+/// Per-thread timezone rules, source identity and last successful freshness check.
 struct Cache {
+  /// Rules used for the next offset lookup.
   zone:         TimeZone,
+  /// Source that produced the rules.
   source:       Source,
-  last_checked: SystemTime,
+  /// Sample taken when the source was last checked.
+  last_checked: Option<SystemTime>,
 }
 
 #[cfg(target_os = "aix")]
+/// AIX's named timezone directory.
 const TZDB_LOCATION: &str = "/usr/share/lib/zoneinfo";
 
 #[cfg(not(any(target_os = "android", target_os = "aix", target_env = "ohos")))]
+/// Named timezone directory on Unix systems using individual `TZif` files.
 const TZDB_LOCATION: &str = "/usr/share/zoneinfo";
 
+/// Read the IANA timezone selected by the operating system, including bundled mobile databases.
+#[allow(
+  clippy::single_call_fn,
+  reason = "keeps the OS-name fallback and its platform-specific database access separate from primary source selection"
+)]
 fn fallback_timezone() -> Option<TimeZone> {
-  let tz_name = iana_time_zone::get_timezone().ok()?;
+  let name = iana_time_zone::get_timezone().ok()?;
   #[cfg(not(any(target_os = "android", target_env = "ohos")))]
-  let bytes = fs::read(format!("{TZDB_LOCATION}/{tz_name}")).ok()?;
+  let bytes = fs::read(format!("{TZDB_LOCATION}/{name}")).ok()?;
   #[cfg(any(target_os = "android", target_env = "ohos"))]
-  let bytes = crate::offset::local::tz_data::for_zone(&tz_name).ok()??;
+  let bytes = crate::offset::local::tz_data::for_zone(&name).ok()??;
   TimeZone::from_tz_data(&bytes).ok()
 }
 
-impl Default for Cache {
-  fn default() -> Cache {
-    // default to UTC if no local timezone can be found
-    let env_tz = env::var("TZ").ok();
-    let env_ref = env_tz.as_deref();
-    Cache {
-      last_checked: SystemTime::now(),
-      source:       Source::new(env_ref),
-      zone:         current_zone(env_ref),
+impl Cache {
+  /// Load the timezone rules immediately, even when a clock sample is unavailable.
+  #[allow(
+    clippy::single_call_fn,
+    reason = "initializes the source identity, timezone rules and first freshness sample together before caching them"
+  )]
+  fn load(sample: Option<SystemTime>) -> Self {
+    let source = Source::current();
+    Self {
+      zone: source.load(),
+      source,
+      last_checked: sample,
     }
+  }
+
+  /// Reuse a recent check while less than a second has elapsed. This avoids reading the timezone
+  /// setting and filesystem on every lookup, while still picking up infrequent system changes
+  /// promptly. A backwards adjustment or a missing clock sample bypasses the delay.
+  fn is_fresh(&self, sample: Option<SystemTime>) -> bool {
+    sample
+      .zip(self.last_checked)
+      .is_some_and(|(current, previous)| current.duration_since(previous).is_ok_and(|elapsed| elapsed.as_secs() == 0))
+  }
+
+  /// Refresh the source after an elapsed second, a backwards clock adjustment, or a missing sample.
+  fn refresh(&mut self, sample: Option<SystemTime>) {
+    if self.is_fresh(sample) {
+      return;
+    }
+    let current = Source::current();
+    if current.needs_reload(&self.source) {
+      self.zone = current.load();
+    }
+    self.source = current;
+    self.last_checked = sample;
   }
 }
 
-fn current_zone(var: Option<&str>) -> TimeZone {
-  TimeZone::local(var)
-    .ok()
-    .or_else(fallback_timezone)
-    .unwrap_or_else(TimeZone::utc)
-}
+#[cfg(test)]
+mod tests {
+  //! Source invalidation and the wall-clock conditions that bypass the refresh delay.
+  use std::time::Duration;
+  use std::time::UNIX_EPOCH;
 
-impl Cache {
-  fn offset(&mut self, d: NaiveDateTime, local: bool) -> MappedLocalTime<FixedOffset> {
-    let now = SystemTime::now();
+  use strict_test_support::ensure_eq;
 
-    match now.duration_since(self.last_checked) {
-      // If the cache has been around for less than a second then we reuse it
-      // unconditionally. This is a reasonable tradeoff because the timezone
-      // generally won't be changing _that_ often, but if the time zone does
-      // change, it will reflect sufficiently quickly from an application
-      // user's perspective.
-      Ok(d) if d.as_secs() < 1 => (),
-      Ok(_) | Err(_) => {
-        let env_tz = env::var("TZ").ok();
-        let env_ref = env_tz.as_deref();
-        let new_source = Source::new(env_ref);
+  use super::Cache;
+  use super::Source;
+  use super::TimeZone;
 
-        let out_of_date = match (&self.source, &new_source) {
-          // change from env to file or file to env, must recreate the zone
-          (
-            Source::Environment {
-              ..
-            },
-            Source::LocalTime {
-              ..
-            },
-          )
-          | (
-            Source::LocalTime {
-              ..
-            },
-            Source::Environment {
-              ..
-            },
-          ) => true,
-          // stay as file, but mtime has changed
-          (
-            Source::LocalTime {
-              mtime: old_mtime,
-            },
-            Source::LocalTime {
-              mtime,
-            },
-          ) if old_mtime != mtime => true,
-          // stay as env, but hash of variable has changed
-          (
-            Source::Environment {
-              hash: old_hash,
-            },
-            Source::Environment {
-              hash,
-            },
-          ) if old_hash != hash => true,
-          // cache can be reused
-          _ => false,
-        };
+  #[test]
+  fn refreshes_on_rollback_expiry_and_missing_clock() -> crate::ComparisonTest<[bool; 5]> {
+    let cache = Cache {
+      zone:         TimeZone::utc(),
+      source:       Source::LocalTime(None),
+      last_checked: Some(UNIX_EPOCH),
+    };
+    let samples = [
+      Some(UNIX_EPOCH),
+      UNIX_EPOCH.checked_add(Duration::from_millis(999)),
+      UNIX_EPOCH.checked_add(Duration::from_secs(1)),
+      UNIX_EPOCH.checked_sub(Duration::from_secs(1)),
+      None,
+    ];
+    ensure_eq(
+      samples.map(|clock| cache.is_fresh(clock)),
+      [true, true, false, false, false],
+      "a cache hit requires a recent forward clock sample",
+    )
+    .map(drop)
+    .map_err(Box::new)
+  }
 
-        if out_of_date {
-          self.zone = current_zone(env_ref);
-        }
-
-        self.last_checked = now;
-        self.source = new_source;
-      }
-    }
-
-    if !local {
-      let offset = self
-        .zone
-        .find_local_time_type(d.and_utc().timestamp())
-        .expect("unable to select local time type")
-        .offset();
-
-      return match FixedOffset::east_opt(offset) {
-        Some(offset) => MappedLocalTime::Single(offset),
-        None => MappedLocalTime::None,
-      };
-    }
-
-    // we pass through the year as the year of a local point in time must either be valid in that
-    // locale, or the entire time was skipped in which case we will return MappedLocalTime::None
-    // anyway.
-    self
-      .zone
-      .find_local_time_type_from_local(d)
-      .expect("unable to select local time type")
-      .and_then(|o| FixedOffset::east_opt(o.offset()))
+  #[test]
+  fn reloads_changed_sources_and_unobservable_metadata() -> crate::ComparisonTest<[bool; 6]> {
+    let local = Source::LocalTime(Some(UNIX_EPOCH));
+    let unknown = Source::LocalTime(None);
+    let named = Source::Environment(String::from("UTC0"));
+    let changed = Source::Environment(String::from("EST5"));
+    let decisions = [
+      local.needs_reload(&local),
+      unknown.needs_reload(&unknown),
+      local.needs_reload(&unknown),
+      named.needs_reload(&local),
+      named.needs_reload(&named),
+      changed.needs_reload(&named),
+    ];
+    ensure_eq(
+      decisions,
+      [false, true, true, true, false, true],
+      "the cache compares the full source identity and retries unreadable metadata",
+    )
+    .map(drop)
+    .map_err(Box::new)
   }
 }

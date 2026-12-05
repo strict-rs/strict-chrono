@@ -3,16 +3,8 @@
 
 //! The UTC (Coordinated Universal Time) time zone.
 
+use core::convert::Infallible;
 use core::fmt;
-#[cfg(all(
-  feature = "now",
-  not(all(
-    target_family = "wasm",
-    feature = "wasmbind",
-    not(any(target_os = "emscripten", target_os = "wasi", target_os = "linux"))
-  ))
-))]
-use std::time::SystemTime;
 
 #[cfg(feature = "rkyv")]
 use rkyv::Archive;
@@ -26,14 +18,9 @@ use super::MappedLocalTime;
 use super::Offset;
 use super::TimeZone;
 #[cfg(feature = "now")]
-#[allow(deprecated)]
-use crate::Date;
+use crate::ClockError;
 #[cfg(feature = "now")]
-#[allow(deprecated)]
 use crate::DateTime;
-#[cfg(feature = "now")]
-use crate::DateTimeConversionError;
-use crate::naive::NaiveDate;
 use crate::naive::NaiveDateTime;
 
 /// The UTC time zone. This is the most efficient time zone when you don't need the local time.
@@ -50,10 +37,17 @@ use crate::naive::NaiveDateTime;
 /// use chrono::TimeZone;
 /// use chrono::Utc;
 ///
-/// let dt = DateTime::from_timestamp(61, 0).unwrap();
-///
-/// assert_eq!(Utc.timestamp_opt(61, 0).unwrap(), dt);
-/// assert_eq!(Utc.with_ymd_and_hms(1970, 1, 1, 0, 1, 1).unwrap(), dt);
+/// # fn main() -> impl std::process::Termination {
+/// let dt = DateTime::from_timestamp(61, 0);
+/// let Ok(timestamp) = Utc.timestamp_opt(61, 0);
+/// let fields = Utc.with_ymd_and_hms(1970, 1, 1, 0, 1, 1).single();
+/// strict_test_support::ensure_eq(
+///   [timestamp, fields],
+///   [dt, dt],
+///   "UTC timestamp and calendar fields agree",
+/// )
+/// .map(drop)
+/// # }
 /// ```
 #[derive(Copy, Clone, PartialEq, Eq, Hash)]
 #[cfg_attr(
@@ -66,68 +60,25 @@ pub struct Utc;
 
 #[cfg(feature = "now")]
 impl Utc {
-  /// Returns a `Date` which corresponds to the current date.
-  #[deprecated(
-    since = "0.4.23",
-    note = "use `Utc::now()` instead, potentially with `.date_naive()`"
-  )]
-  #[allow(deprecated)]
-  #[must_use]
-  pub fn today() -> Date<Utc> {
-    Utc::now().date()
-  }
-
-  /// Returns a `DateTime<Utc>` which corresponds to the current date and time in UTC.
-  ///
-  /// See also the similar [`Local::now()`] which returns `DateTime<Local>`, i.e. the local date
-  /// and time including offset from UTC.
-  ///
-  /// [`Local::now()`]: crate::Local::now
-  ///
-  /// # Panics
-  ///
-  /// Panics when the platform sample is invalid or outside Chrono's range.
-  /// Use [`Utc::try_now`] to receive the sample in a typed error instead.
-  ///
-  /// # Example
-  ///
-  /// ```
-  /// # #![allow(unused_variables)]
-  /// # use chrono::{FixedOffset, Utc};
-  /// // Current time in UTC
-  /// let now_utc = Utc::now();
-  ///
-  /// // Current date in UTC
-  /// let today_utc = now_utc.date_naive();
-  ///
-  /// // Current time in some timezone (let's use +05:00)
-  /// let offset = FixedOffset::east_opt(5 * 60 * 60).unwrap();
-  /// let now_with_offset = Utc::now().with_timezone(&offset);
-  /// ```
-  #[must_use]
-  pub fn now() -> DateTime<Utc> {
-    Self::try_now().expect("current time outside Chrono's range")
-  }
-
   /// Samples the current UTC wall time, reporting conversion failure explicitly.
   ///
   /// This performs a fresh platform clock read. It is not monotonic: clock
   /// corrections can move successive samples backward. Times before the Unix
   /// epoch are supported. Precision is limited by the platform clock.
   ///
-  /// On native platforms this uses [`std::time::SystemTime`]. On JavaScript
-  /// WebAssembly targets with `wasmbind`, this uses a JavaScript `Date` with
-  /// millisecond precision. It does not recover failures of the host clock
-  /// acquisition itself, such as an unsupported target or a host exception.
+  /// The native provider returns a [`std::time::SystemTime`] sample with the host's precision.
+  /// UEFI applications register their provider through `strict_system_clock::uefi::register`
+  /// at startup. On JavaScript WebAssembly targets with `wasmbind`, the sample is a JavaScript
+  /// `Date`.
   ///
   /// # Errors
   ///
-  /// Returns [`DateTimeConversionError`] retaining the observed platform sample
-  /// when it is invalid or outside Chrono's range.
+  /// [`ClockError::Acquisition`] retains the platform error when a native clock read fails.
+  /// [`ClockError::Conversion`] retains the sample when it exceeds the supported range.
   ///
   /// ```
   /// # #[cfg(feature = "now")]
-  /// # fn main() -> Result<(), chrono::DateTimeConversionError> {
+  /// # fn main() -> Result<(), chrono::ClockError> {
   /// let current = chrono::Utc::try_now()?;
   /// let timestamp = current.timestamp();
   /// # let _ = timestamp;
@@ -141,8 +92,13 @@ impl Utc {
     feature = "wasmbind",
     not(any(target_os = "emscripten", target_os = "wasi", target_os = "linux"))
   )))]
-  pub fn try_now() -> Result<DateTime<Utc>, DateTimeConversionError> {
-    DateTime::from_system_time(SystemTime::now())
+  #[allow(
+    clippy::single_call_fn,
+    reason = "exposes fallible native UTC wall-clock sampling independently of local timezone resolution"
+  )]
+  pub fn try_now() -> Result<DateTime<Self>, ClockError> {
+    let sample = strict_system_clock::now()?;
+    DateTime::from_system_time(sample).map_err(ClockError::from)
   }
 
   /// Samples the current UTC wall time from a JavaScript `Date`.
@@ -153,61 +109,56 @@ impl Utc {
   ///
   /// # Errors
   ///
-  /// Returns [`DateTimeConversionError::JsDate`] retaining the sample and its
-  /// observed milliseconds if it is invalid or outside Chrono's range.
+  /// Returns [`ClockError::Conversion`] with the original JavaScript date and its observed
+  /// milliseconds if the sample is invalid or exceeds the supported range.
   #[cfg(all(
     target_family = "wasm",
     feature = "wasmbind",
     not(any(target_os = "emscripten", target_os = "wasi", target_os = "linux"))
   ))]
-  pub fn try_now() -> Result<DateTime<Utc>, DateTimeConversionError> {
-    DateTime::from_js_date(js_sys::Date::new_0())
+  pub fn try_now() -> Result<DateTime<Self>, ClockError> {
+    DateTime::from_js_date(js_sys::Date::new_0()).map_err(ClockError::from)
   }
 }
 
 impl TimeZone for Utc {
-  type Offset = Utc;
+  type Offset = Self;
+  type OffsetError = Infallible;
 
-  fn from_offset(_state: &Utc) -> Utc {
-    Utc
-  }
-
-  fn offset_from_local_date(&self, _local: &NaiveDate) -> MappedLocalTime<Utc> {
-    MappedLocalTime::Single(Utc)
-  }
-  fn offset_from_local_datetime(&self, _local: &NaiveDateTime) -> MappedLocalTime<Utc> {
-    MappedLocalTime::Single(Utc)
+  fn from_offset(_state: &Self) -> Self {
+    Self
   }
 
-  fn offset_from_utc_date(&self, _utc: &NaiveDate) -> Utc {
-    Utc
+  fn offset_from_local_datetime(&self, _local: NaiveDateTime) -> MappedLocalTime<Self> {
+    MappedLocalTime::Single(Self)
   }
-  fn offset_from_utc_datetime(&self, _utc: &NaiveDateTime) -> Utc {
-    Utc
+
+  fn offset_from_utc_datetime(&self, _utc: NaiveDateTime) -> Result<Self, Self::OffsetError> {
+    Ok(Self)
   }
 }
 
 impl Offset for Utc {
   fn fix(&self) -> FixedOffset {
-    FixedOffset::east_opt(0).unwrap()
+    FixedOffset::UTC
   }
 }
 
 impl fmt::Debug for Utc {
-  fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     write!(f, "Z")
   }
 }
 
 impl fmt::Display for Utc {
-  fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     write!(f, "UTC")
   }
 }
 
 #[cfg(feature = "defmt")]
 impl defmt::Format for Utc {
-  fn format(&self, fmt: defmt::Formatter) {
+  fn format(&self, fmt: defmt::Formatter<'_>) {
     defmt::write!(fmt, "Z");
   }
 }

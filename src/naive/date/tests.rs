@@ -1,702 +1,841 @@
+use core::ops::RangeInclusive;
+
 use super::Days;
 use super::MAX_YEAR;
 use super::MIN_YEAR;
 use super::Months;
 use super::NaiveDate;
-use crate::Datelike;
+use crate::Datelike as _;
+use crate::TextFailure;
 use crate::TimeDelta;
 use crate::Weekday;
-use crate::naive::internals::A;
-use crate::naive::internals::AG;
-use crate::naive::internals::B;
-use crate::naive::internals::BA;
-use crate::naive::internals::C;
-use crate::naive::internals::CB;
-use crate::naive::internals::D;
-use crate::naive::internals::DC;
-use crate::naive::internals::E;
-use crate::naive::internals::ED;
-use crate::naive::internals::F;
-use crate::naive::internals::FE;
-use crate::naive::internals::G;
-use crate::naive::internals::GF;
 use crate::naive::internals::YearFlags;
+use crate::naive::tests::YEAR_CLASSES;
+#[cfg(feature = "rkyv-validation")]
+use crate::rkyv::ArchiveFailure;
+#[cfg(feature = "rkyv-validation")]
+use crate::rkyv::check_archives;
+use crate::text_round_trips;
 
-// as it is hard to verify year flags in `NaiveDate::MIN` and `NaiveDate::MAX`,
-// we use a separate run-time test.
+/// Gregorian year, one-based month and day.
+type Civil = (i32, u32, u32);
+
+/// Retain what was supplied to the constructor or setter and its optional date.
+type DateReading<Input> = (Input, Option<Civil>, Option<NaiveDate>);
+
+/// A failed calendar reading with the full source input.
+type DateFailure<Input> = strict_test_support::PredicateFailure<DateReading<Input>>;
+
+/// Construct a calendar date from the fields used throughout these cases.
+fn calendar_day((year, month, day): Civil) -> Option<NaiveDate> {
+  NaiveDate::from_ymd_opt(year, month, day)
+}
+
+/// Compare the public calendar fields independently of the constructor used.
+fn civil_fields(calendar: NaiveDate) -> Civil {
+  (calendar.year(), calendar.month(), calendar.day())
+}
+
+/// Check each constructor result without discarding the failing input.
+fn check_dates<Input>(samples: impl IntoIterator<Item = DateReading<Input>>) -> Result<Vec<DateReading<Input>>, DateFailure<Input>> {
+  samples
+    .into_iter()
+    .map(|reading| {
+      strict_test_support::ensure_that(
+        reading,
+        "the date has the expected Gregorian fields or is out of range",
+        |&(_, expected, actual)| actual.map(civil_fields) == expected,
+      )
+    })
+    .collect()
+}
+
+/// Constructed bounds, maximum time span, and the two private calendar-buffer dates.
+type Bounds = ([Option<NaiveDate>; 2], Option<i64>, [NaiveDate; 2]);
+
 #[test]
-fn test_date_bounds() {
-  let calculated_min = NaiveDate::from_ymd_opt(MIN_YEAR, 1, 1).unwrap();
-  let calculated_max = NaiveDate::from_ymd_opt(MAX_YEAR, 12, 31).unwrap();
-  assert!(
-    NaiveDate::MIN == calculated_min,
-    "`NaiveDate::MIN` should have year flag {:?}",
-    calculated_min.year_flags()
-  );
-  assert!(
-    NaiveDate::MAX == calculated_max,
-    "`NaiveDate::MAX` should have year flag {:?} and ordinal {}",
-    calculated_max.year_flags(),
-    calculated_max.ordinal()
-  );
-
-  // let's also check that the entire range do not exceed 2^44 seconds
-  // (sometimes used for bounding `TimeDelta` against overflow)
-  let maxsecs = NaiveDate::MAX.signed_duration_since(NaiveDate::MIN).num_seconds();
-  let maxsecs = maxsecs + 86401; // also take care of DateTime
-  assert!(
-    maxsecs < (1 << MAX_BITS),
-    "The entire `NaiveDate` range somehow exceeds 2^{MAX_BITS} seconds"
-  );
-
-  const BEFORE_MIN: NaiveDate = NaiveDate::BEFORE_MIN;
-  assert_eq!(BEFORE_MIN.year_flags(), YearFlags::from_year(BEFORE_MIN.year()));
-  assert_eq!((BEFORE_MIN.month(), BEFORE_MIN.day()), (12, 31));
-
-  const AFTER_MAX: NaiveDate = NaiveDate::AFTER_MAX;
-  assert_eq!(AFTER_MAX.year_flags(), YearFlags::from_year(AFTER_MAX.year()));
-  assert_eq!((AFTER_MAX.month(), AFTER_MAX.day()), (1, 1));
+fn test_date_bounds() -> Result<(), strict_test_support::PredicateFailure<Bounds>> {
+  let endpoints = [calendar_day((MIN_YEAR, 1, 1)), calendar_day((MAX_YEAR, 12, 31))];
+  let seconds = NaiveDate::MAX
+    .signed_duration_since(NaiveDate::MIN)
+    .num_seconds()
+    .checked_add(86_401);
+  strict_test_support::ensure_that(
+    (endpoints, seconds, [NaiveDate::BEFORE_MIN, NaiveDate::AFTER_MAX]),
+    "packed extrema and their buffer days retain valid calendar flags and bounded duration",
+    |&(dates, span, buffer)| {
+      dates == [Some(NaiveDate::MIN), Some(NaiveDate::MAX)]
+        && span.is_some_and(|count| count < (1_i64 << MAX_BITS))
+        && buffer.map(|day| (day.month(), day.day())) == [(12, 31), (1, 1)]
+        && buffer.iter().all(|day| day.year_flags() == YearFlags::from_year(day.year()))
+    },
+  )
+  .map(drop)
 }
 
 #[test]
-fn diff_months() {
-  // identity
-  assert_eq!(
-    NaiveDate::from_ymd_opt(2022, 8, 3).unwrap().checked_add_months(Months::new(0)),
-    Some(NaiveDate::from_ymd_opt(2022, 8, 3).unwrap())
-  );
+fn diff_months() -> Result<(), DateFailure<(Civil, i64)>> {
+  let august = (2022, 8, 3);
+  let changes = [
+    (august, 0_i64, Some(august)),
+    (august, 2_147_483_648, None),
+    (august, -2_147_483_649, None),
+    ((MAX_YEAR, 12, 31), 1, None),
+    ((MIN_YEAR, 1, 1), -1, None),
+    (august, -24_600, Some((-28, 8, 3))),
+    (august, 6, Some((2023, 2, 3))),
+    (august, -10, Some((2021, 10, 3))),
+    ((2022, 1, 29), 1, Some((2022, 2, 28))),
+    ((2022, 10, 29), 16, Some((2024, 2, 29))),
+    ((2022, 10, 31), 2, Some((2022, 12, 31))),
+    ((2022, 10, 31), -10, Some((2021, 12, 31))),
+    (august, 5, Some((2023, 1, 3))),
+    (august, -7, Some((2022, 1, 3))),
+  ];
+  check_dates(changes.map(|(start, shift, expected)| {
+    let actual = calendar_day(start).and_then(|clock| {
+      let months = Months::new(u32::try_from(shift.unsigned_abs()).ok()?);
+      if shift < 0 {
+        clock.checked_sub_months(months)
+      } else {
+        clock.checked_add_months(months)
+      }
+    });
+    ((start, shift), expected, actual)
+  }))
+  .map(drop)
+}
 
-  // add with months exceeding `i32::MAX`
-  assert_eq!(
-    NaiveDate::from_ymd_opt(2022, 8, 3)
-      .unwrap()
-      .checked_add_months(Months::new(i32::MAX as u32 + 1)),
-    None
-  );
+/// Gregorian year, anchor, and all nine dates that share its weekday.
+type DoomsdayDates = (i32, Option<NaiveDate>, [Option<NaiveDate>; 9]);
 
-  // sub with months exceeding `i32::MIN`
-  assert_eq!(
-    NaiveDate::from_ymd_opt(2022, 8, 3)
-      .unwrap()
-      .checked_sub_months(Months::new(i32::MIN.unsigned_abs() + 1)),
-    None
-  );
-
-  // add overflowing year
-  assert_eq!(NaiveDate::MAX.checked_add_months(Months::new(1)), None);
-
-  // add underflowing year
-  assert_eq!(NaiveDate::MIN.checked_sub_months(Months::new(1)), None);
-
-  // sub crossing year 0 boundary
-  assert_eq!(
-    NaiveDate::from_ymd_opt(2022, 8, 3)
-      .unwrap()
-      .checked_sub_months(Months::new(2050 * 12)),
-    Some(NaiveDate::from_ymd_opt(-28, 8, 3).unwrap())
-  );
-
-  // add crossing year boundary
-  assert_eq!(
-    NaiveDate::from_ymd_opt(2022, 8, 3).unwrap().checked_add_months(Months::new(6)),
-    Some(NaiveDate::from_ymd_opt(2023, 2, 3).unwrap())
-  );
-
-  // sub crossing year boundary
-  assert_eq!(
-    NaiveDate::from_ymd_opt(2022, 8, 3).unwrap().checked_sub_months(Months::new(10)),
-    Some(NaiveDate::from_ymd_opt(2021, 10, 3).unwrap())
-  );
-
-  // add clamping day, non-leap year
-  assert_eq!(
-    NaiveDate::from_ymd_opt(2022, 1, 29).unwrap().checked_add_months(Months::new(1)),
-    Some(NaiveDate::from_ymd_opt(2022, 2, 28).unwrap())
-  );
-
-  // add to leap day
-  assert_eq!(
-    NaiveDate::from_ymd_opt(2022, 10, 29)
-      .unwrap()
-      .checked_add_months(Months::new(16)),
-    Some(NaiveDate::from_ymd_opt(2024, 2, 29).unwrap())
-  );
-
-  // add into december
-  assert_eq!(
-    NaiveDate::from_ymd_opt(2022, 10, 31)
-      .unwrap()
-      .checked_add_months(Months::new(2)),
-    Some(NaiveDate::from_ymd_opt(2022, 12, 31).unwrap())
-  );
-
-  // sub into december
-  assert_eq!(
-    NaiveDate::from_ymd_opt(2022, 10, 31)
-      .unwrap()
-      .checked_sub_months(Months::new(10)),
-    Some(NaiveDate::from_ymd_opt(2021, 12, 31).unwrap())
-  );
-
-  // add into january
-  assert_eq!(
-    NaiveDate::from_ymd_opt(2022, 8, 3).unwrap().checked_add_months(Months::new(5)),
-    Some(NaiveDate::from_ymd_opt(2023, 1, 3).unwrap())
-  );
-
-  // sub into january
-  assert_eq!(
-    NaiveDate::from_ymd_opt(2022, 8, 3).unwrap().checked_sub_months(Months::new(7)),
-    Some(NaiveDate::from_ymd_opt(2022, 1, 3).unwrap())
-  );
+#[test]
+fn test_readme_doomsday() -> crate::PredicateTest<DoomsdayDates> {
+  (MIN_YEAR..=MAX_YEAR).try_for_each(|year| {
+    let february_end = calendar_day((year, 3, 1)).and_then(NaiveDate::pred_opt);
+    let dates =
+      [(4, 4), (6, 6), (8, 8), (10, 10), (12, 12), (5, 9), (9, 5), (7, 11), (11, 7)].map(|(month, day)| calendar_day((year, month, day)));
+    strict_test_support::ensure_that(
+      (year, february_end, dates),
+      "the nine doomsday dates have the weekday of the last day of February",
+      |&(_, anchor, days)| {
+        anchor.is_some_and(|last| {
+          days
+            .iter()
+            .all(|day| day.is_some_and(|clock| clock.weekday() == last.weekday()))
+        })
+      },
+    )
+    .map(drop)
+    .map_err(Box::new)
+  })
 }
 
 #[test]
-fn test_readme_doomsday() {
-  for y in NaiveDate::MIN.year()..=NaiveDate::MAX.year() {
-    // even months
-    let d4 = NaiveDate::from_ymd_opt(y, 4, 4).unwrap();
-    let d6 = NaiveDate::from_ymd_opt(y, 6, 6).unwrap();
-    let d8 = NaiveDate::from_ymd_opt(y, 8, 8).unwrap();
-    let d10 = NaiveDate::from_ymd_opt(y, 10, 10).unwrap();
-    let d12 = NaiveDate::from_ymd_opt(y, 12, 12).unwrap();
+fn test_date_from_ymd() -> Result<(), DateFailure<Civil>> {
+  let cases = [
+    ((2012, 0, 1), false),
+    ((2012, 1, 1), true),
+    ((2012, 2, 29), true),
+    ((2014, 2, 29), false),
+    ((2014, 3, 0), false),
+    ((2014, 3, 1), true),
+    ((2014, 3, 31), true),
+    ((2014, 3, 32), false),
+    ((2014, 12, 31), true),
+    ((2014, 13, 1), false),
+  ];
+  check_dates(cases.map(|(fields, valid)| (fields, valid.then_some(fields), calendar_day(fields)))).map(drop)
+}
 
-    // nine to five, seven-eleven
-    let d59 = NaiveDate::from_ymd_opt(y, 5, 9).unwrap();
-    let d95 = NaiveDate::from_ymd_opt(y, 9, 5).unwrap();
-    let d711 = NaiveDate::from_ymd_opt(y, 7, 11).unwrap();
-    let d117 = NaiveDate::from_ymd_opt(y, 11, 7).unwrap();
+/// Known one-based ordinals for a leap year and a common year.
+const ORDINAL_DATES: [(Civil, u32); 18] = [
+  ((2012, 1, 1), 1),
+  ((2012, 1, 2), 2),
+  ((2012, 2, 1), 32),
+  ((2012, 2, 29), 60),
+  ((2012, 3, 1), 61),
+  ((2012, 4, 9), 100),
+  ((2012, 7, 18), 200),
+  ((2012, 10, 26), 300),
+  ((2012, 12, 31), 366),
+  ((2014, 1, 1), 1),
+  ((2014, 1, 2), 2),
+  ((2014, 2, 1), 32),
+  ((2014, 2, 28), 59),
+  ((2014, 3, 1), 60),
+  ((2014, 4, 10), 100),
+  ((2014, 7, 19), 200),
+  ((2014, 10, 27), 300),
+  ((2014, 12, 31), 365),
+];
 
-    // "March 0"
-    let d30 = NaiveDate::from_ymd_opt(y, 3, 1).unwrap().pred_opt().unwrap();
+#[test]
+fn test_date_from_yo() -> Result<(), DateFailure<(i32, u32)>> {
+  let valid = ORDINAL_DATES.map(|(fields, ordinal)| ((fields.0, ordinal), Some(fields)));
+  let invalid = [(2012, 0), (2012, 367), (2012, OVERSIZED_ORDINAL), (2014, 0), (2014, 366)].map(|coordinates| (coordinates, None));
+  check_dates(
+    valid
+      .into_iter()
+      .chain(invalid)
+      .map(|((year, ordinal), expected)| ((year, ordinal), expected, NaiveDate::from_yo_opt(year, ordinal))),
+  )
+  .map(drop)
+}
 
-    let weekday = d30.weekday();
-    let other_dates = [d4, d6, d8, d10, d12, d59, d95, d711, d117];
-    assert!(other_dates.iter().all(|d| d.weekday() == weekday));
+/// ISO coordinates, the expected Gregorian components, and the date returned by the constructor.
+type IsoReading = ((i32, u32, Weekday), Option<(i32, u32, u32)>, Option<NaiveDate>);
+
+#[test]
+fn test_date_from_isoywd() -> Result<(), strict_test_support::PredicateFailure<Vec<IsoReading>>> {
+  let mut cases = vec![
+    ((2004, 0, Weekday::Sun), None),
+    ((2004, 1, Weekday::Mon), Some((2003, 12, 29))),
+    ((2004, 1, Weekday::Sun), Some((2004, 1, 4))),
+    ((2004, 2, Weekday::Mon), Some((2004, 1, 5))),
+    ((2004, 2, Weekday::Sun), Some((2004, 1, 11))),
+    ((2004, 52, Weekday::Mon), Some((2004, 12, 20))),
+    ((2004, 52, Weekday::Sun), Some((2004, 12, 26))),
+    ((2004, 53, Weekday::Mon), Some((2004, 12, 27))),
+    ((2004, 53, Weekday::Sun), Some((2005, 1, 2))),
+    ((2004, 54, Weekday::Mon), None),
+    ((2011, 0, Weekday::Sun), None),
+    ((2011, 1, Weekday::Mon), Some((2011, 1, 3))),
+    ((2011, 1, Weekday::Sun), Some((2011, 1, 9))),
+    ((2011, 2, Weekday::Mon), Some((2011, 1, 10))),
+    ((2011, 2, Weekday::Sun), Some((2011, 1, 16))),
+    ((2018, 51, Weekday::Mon), Some((2018, 12, 17))),
+    ((2018, 51, Weekday::Sun), Some((2018, 12, 23))),
+    ((2018, 52, Weekday::Mon), Some((2018, 12, 24))),
+    ((2018, 52, Weekday::Sun), Some((2018, 12, 30))),
+    ((2018, 53, Weekday::Mon), None),
+  ];
+  for year in [i32::MIN, i32::MAX] {
+    for week in [1, 52, 53] {
+      for weekday in Weekday::MONDAY_FIRST {
+        cases.push(((year, week, weekday), None));
+      }
+    }
   }
+  let readings = cases
+    .into_iter()
+    .map(|(input, expected)| {
+      let (year, week, weekday) = input;
+      (input, expected, NaiveDate::from_isoywd_opt(year, week, weekday))
+    })
+    .collect();
+  strict_test_support::ensure_that(
+    readings,
+    "ISO weeks resolve across year boundaries and reject unrepresentable years",
+    |rows: &Vec<IsoReading>| {
+      rows
+        .iter()
+        .all(|&(_, expected, date)| expected == date.map(|day| (day.year(), day.month(), day.day())))
+    },
+  )
+  .map(drop)
+}
+
+/// An ISO week coordinate, its calendar resolution, and the last week in its year.
+type IsoCoordinate = (i32, u32, Weekday, Option<NaiveDate>, Option<u32>);
+
+#[test]
+fn test_date_from_isoywd_and_iso_week() -> crate::PredicateTest<IsoCoordinate> {
+  let weeks = (2000..=2400).flat_map(|year| {
+    // December 28 always belongs to the final ISO week of its year.
+    let last = calendar_day((year, 12, 28)).map(|day| day.iso_week().week());
+    (1..=53).map(move |week| (year, week, last))
+  });
+  let round_trips = |&(iso_year, iso_week, weekday, actual, limit): &IsoCoordinate| {
+    let Some(final_week) = limit else { return false };
+    actual.map_or(iso_week > final_week, |day| {
+      iso_week <= final_week && day.weekday() == weekday && (day.iso_week().year(), day.iso_week().week()) == (iso_year, iso_week)
+    })
+  };
+  for (year, week, last) in weeks {
+    for weekday in Weekday::MONDAY_FIRST {
+      let resolved = NaiveDate::from_isoywd_opt(year, week, weekday);
+      strict_test_support::ensure_that(
+        (year, week, weekday, resolved, last),
+        "every ISO week coordinate round-trips across a Gregorian cycle and excess weeks are rejected",
+        round_trips,
+      )
+      .map(drop)?;
+    }
+  }
+  Ok(())
+}
+
+/// Original coordinates, date construction, ISO reconstruction, and month length.
+type IsoRoundTrip = (Civil, Option<NaiveDate>, Option<NaiveDate>, Option<u8>);
+
+#[test]
+fn gregorian_dates_round_trip_via_iso_coordinates() -> crate::PredicateTest<IsoRoundTrip> {
+  let resolve_iso = |date: NaiveDate| {
+    let week = date.iso_week();
+    NaiveDate::from_isoywd_opt(week.year(), week.week(), date.weekday())
+  };
+  let months = (2000..=2400).flat_map(|year| (1..=12).map(move |month| (year, month)));
+  for (year, month) in months {
+    let length = NaiveDate::month_length(year, month);
+    for day in 1..=31 {
+      let fields = (year, month, day);
+      let original = calendar_day(fields);
+      let rebuilt = original.and_then(resolve_iso);
+      strict_test_support::ensure_that(
+        (fields, original, rebuilt, length),
+        "valid Gregorian dates reconstruct from ISO coordinates",
+        |&((_, _, requested), civil, actual, limit)| {
+          limit.is_some_and(|last| civil.is_some() == (requested <= u32::from(last))) && actual == civil
+        },
+      )
+      .map(drop)?;
+    }
+  }
+  Ok(())
 }
 
 #[test]
-fn test_date_from_ymd() {
-  let from_ymd = NaiveDate::from_ymd_opt;
+fn test_date_from_num_days_from_ce() -> Result<(), strict_test_support::PredicateFailure<DayCountCase>> {
+  let minimum = NaiveDate::MIN.common_era_day();
+  let maximum = NaiveDate::MAX.common_era_day();
+  let cases = [
+    (1, Some((1, 1, 1))),
+    (2, Some((1, 1, 2))),
+    (31, Some((1, 1, 31))),
+    (32, Some((1, 2, 1))),
+    (59, Some((1, 2, 28))),
+    (60, Some((1, 3, 1))),
+    (365, Some((1, 12, 31))),
+    (366, Some((2, 1, 1))),
+    (731, Some((3, 1, 1))),
+    (1_096, Some((4, 1, 1))),
+    (1_462, Some((5, 1, 1))),
+    (146_098, Some((401, 1, 1))),
+    (730_486, Some((2001, 1, 1))),
+    (719_163, Some((1970, 1, 1))),
+    (0, Some((0, 12, 31))),
+    (-365, Some((0, 1, 1))),
+    (-366, Some((-1, 12, 31))),
+    (minimum, Some((MIN_YEAR, 1, 1))),
+    (minimum.saturating_sub(1), None),
+    (maximum, Some((MAX_YEAR, 12, 31))),
+    (maximum.saturating_add(1), None),
+    (i32::MIN, None),
+    (i32::MAX, None),
+  ];
+  cases.into_iter().try_for_each(|(count, expected)| {
+    strict_test_support::ensure_that(
+      (count, NaiveDate::from_num_days_from_ce_opt(count), expected),
+      "Common Era day selects the expected calendar fields",
+      |&(_, reading, fields)| reading.map(|day| (day.year(), day.month(), day.day())) == fields,
+    )
+    .map(drop)
+  })
+}
 
-  assert!(from_ymd(2012, 0, 1).is_none());
-  assert!(from_ymd(2012, 1, 1).is_some());
-  assert!(from_ymd(2012, 2, 29).is_some());
-  assert!(from_ymd(2014, 2, 29).is_none());
-  assert!(from_ymd(2014, 3, 0).is_none());
-  assert!(from_ymd(2014, 3, 1).is_some());
-  assert!(from_ymd(2014, 3, 31).is_some());
-  assert!(from_ymd(2014, 3, 32).is_none());
-  assert!(from_ymd(2014, 12, 31).is_some());
-  assert!(from_ymd(2014, 13, 1).is_none());
+/// Day count, decoded calendar date, and independent expected year, month and day.
+type DayCountCase = (i32, Option<NaiveDate>, Option<(i32, u32, u32)>);
+
+/// Whole-year counts immediately before and on an anniversary, including reversed dates.
+type AnniversaryReadings = Option<[Option<u32>; 4]>;
+
+#[test]
+fn whole_years_advance_on_the_calendar_anniversary() -> crate::ComparisonTest<AnniversaryReadings> {
+  let elapsed = (|| {
+    let start = NaiveDate::from_ymd_opt(2020, 6, 15)?;
+    let before = NaiveDate::from_ymd_opt(2021, 6, 14)?;
+    let anniversary = NaiveDate::from_ymd_opt(2021, 6, 15)?;
+    let later = NaiveDate::from_ymd_opt(2021, 7, 1)?;
+    Some([
+      before.years_since(start),
+      anniversary.years_since(start),
+      later.years_since(start),
+      start.years_since(before),
+    ])
+  })();
+  strict_test_support::ensure_eq(
+    elapsed,
+    Some([Some(0), Some(1), Some(1), None]),
+    "whole years depend on the calendar anniversary",
+  )
+  .map(drop)
+  .map_err(Box::new)
 }
 
 #[test]
-fn test_date_from_yo() {
-  let from_yo = NaiveDate::from_yo_opt;
-  let ymd = |y, m, d| NaiveDate::from_ymd_opt(y, m, d).unwrap();
-
-  assert_eq!(from_yo(2012, 0), None);
-  assert_eq!(from_yo(2012, 1), Some(ymd(2012, 1, 1)));
-  assert_eq!(from_yo(2012, 2), Some(ymd(2012, 1, 2)));
-  assert_eq!(from_yo(2012, 32), Some(ymd(2012, 2, 1)));
-  assert_eq!(from_yo(2012, 60), Some(ymd(2012, 2, 29)));
-  assert_eq!(from_yo(2012, 61), Some(ymd(2012, 3, 1)));
-  assert_eq!(from_yo(2012, 100), Some(ymd(2012, 4, 9)));
-  assert_eq!(from_yo(2012, 200), Some(ymd(2012, 7, 18)));
-  assert_eq!(from_yo(2012, 300), Some(ymd(2012, 10, 26)));
-  assert_eq!(from_yo(2012, 366), Some(ymd(2012, 12, 31)));
-  assert_eq!(from_yo(2012, 367), None);
-  assert_eq!(from_yo(2012, (1 << 28) | 60), None);
-
-  assert_eq!(from_yo(2014, 0), None);
-  assert_eq!(from_yo(2014, 1), Some(ymd(2014, 1, 1)));
-  assert_eq!(from_yo(2014, 2), Some(ymd(2014, 1, 2)));
-  assert_eq!(from_yo(2014, 32), Some(ymd(2014, 2, 1)));
-  assert_eq!(from_yo(2014, 59), Some(ymd(2014, 2, 28)));
-  assert_eq!(from_yo(2014, 60), Some(ymd(2014, 3, 1)));
-  assert_eq!(from_yo(2014, 100), Some(ymd(2014, 4, 10)));
-  assert_eq!(from_yo(2014, 200), Some(ymd(2014, 7, 19)));
-  assert_eq!(from_yo(2014, 300), Some(ymd(2014, 10, 27)));
-  assert_eq!(from_yo(2014, 365), Some(ymd(2014, 12, 31)));
-  assert_eq!(from_yo(2014, 366), None);
+fn signed_day_counts_round_trip_on_both_sides_of_year_one() -> crate::PredicateTest<Vec<DayCountRoundTrip>> {
+  check_day_counts(NaiveDate::from_num_days_from_ce_opt, |day| day.num_days_from_ce()).map(drop)
 }
 
 #[test]
-fn test_date_from_isoywd() {
-  let from_isoywd = NaiveDate::from_isoywd_opt;
-  let ymd = |y, m, d| NaiveDate::from_ymd_opt(y, m, d).unwrap();
-
-  assert_eq!(from_isoywd(2004, 0, Weekday::Sun), None);
-  assert_eq!(from_isoywd(2004, 1, Weekday::Mon), Some(ymd(2003, 12, 29)));
-  assert_eq!(from_isoywd(2004, 1, Weekday::Sun), Some(ymd(2004, 1, 4)));
-  assert_eq!(from_isoywd(2004, 2, Weekday::Mon), Some(ymd(2004, 1, 5)));
-  assert_eq!(from_isoywd(2004, 2, Weekday::Sun), Some(ymd(2004, 1, 11)));
-  assert_eq!(from_isoywd(2004, 52, Weekday::Mon), Some(ymd(2004, 12, 20)));
-  assert_eq!(from_isoywd(2004, 52, Weekday::Sun), Some(ymd(2004, 12, 26)));
-  assert_eq!(from_isoywd(2004, 53, Weekday::Mon), Some(ymd(2004, 12, 27)));
-  assert_eq!(from_isoywd(2004, 53, Weekday::Sun), Some(ymd(2005, 1, 2)));
-  assert_eq!(from_isoywd(2004, 54, Weekday::Mon), None);
-
-  assert_eq!(from_isoywd(2011, 0, Weekday::Sun), None);
-  assert_eq!(from_isoywd(2011, 1, Weekday::Mon), Some(ymd(2011, 1, 3)));
-  assert_eq!(from_isoywd(2011, 1, Weekday::Sun), Some(ymd(2011, 1, 9)));
-  assert_eq!(from_isoywd(2011, 2, Weekday::Mon), Some(ymd(2011, 1, 10)));
-  assert_eq!(from_isoywd(2011, 2, Weekday::Sun), Some(ymd(2011, 1, 16)));
-
-  assert_eq!(from_isoywd(2018, 51, Weekday::Mon), Some(ymd(2018, 12, 17)));
-  assert_eq!(from_isoywd(2018, 51, Weekday::Sun), Some(ymd(2018, 12, 23)));
-  assert_eq!(from_isoywd(2018, 52, Weekday::Mon), Some(ymd(2018, 12, 24)));
-  assert_eq!(from_isoywd(2018, 52, Weekday::Sun), Some(ymd(2018, 12, 30)));
-  assert_eq!(from_isoywd(2018, 53, Weekday::Mon), None);
+fn wide_year_fields_report_invalid_ordinals_and_day_count_overflow() -> crate::ComparisonTest<[Option<i32>; 8]> {
+  let fields = [
+    (1_000_001, 1),
+    (-999_999, 1),
+    (i32::MIN, 1),
+    (i32::MAX, 1),
+    (2000, 0),
+    (2000, 367),
+    (1900, 366),
+    (0, 366),
+  ];
+  strict_test_support::ensure_eq(
+    fields.map(|(year, ordinal)| NaiveDate::checked_common_era_day(year, ordinal)),
+    [Some(365_242_501), Some(-365_242_499), None, None, None, None, None, Some(0)],
+    "Gregorian cycles, invalid ordinals and the signed day count range",
+  )
+  .map(drop)
+  .map_err(Box::new)
 }
 
 #[test]
-fn test_date_from_isoywd_and_iso_week() {
-  for year in 2000..2401 {
-    for week in 1..54 {
-      for &weekday in [
-        Weekday::Mon,
-        Weekday::Tue,
-        Weekday::Wed,
-        Weekday::Thu,
-        Weekday::Fri,
-        Weekday::Sat,
-        Weekday::Sun,
-      ]
+fn test_date_from_epoch_days() -> Result<(), DateFailure<i32>> {
+  let fixed = [
+    (-719_162, (1, 1, 1)),
+    (0, (1970, 1, 1)),
+    (1, (1970, 1, 2)),
+    (2, (1970, 1, 3)),
+    (30, (1970, 1, 31)),
+    (31, (1970, 2, 1)),
+    (58, (1970, 2, 28)),
+    (59, (1970, 3, 1)),
+    (364, (1970, 12, 31)),
+    (365, (1971, 1, 1)),
+    (730, (1972, 1, 1)),
+    (1096, (1973, 1, 1)),
+    (1461, (1974, 1, 1)),
+    (13_036, (2005, 9, 10)),
+    (-365, (1969, 1, 1)),
+    (-366, (1968, 12, 31)),
+    (NaiveDate::MIN.to_epoch_days(), (MIN_YEAR, 1, 1)),
+    (NaiveDate::MAX.to_epoch_days(), (MAX_YEAR, 12, 31)),
+  ];
+  let invalid = [
+    NaiveDate::MIN.to_epoch_days().saturating_sub(1),
+    NaiveDate::MAX.to_epoch_days().saturating_add(1),
+    i32::MIN,
+    i32::MAX,
+  ];
+  check_dates(
+    fixed
+      .map(|(count, expected)| (count, Some(expected), NaiveDate::from_epoch_days(count)))
+      .into_iter()
+      .chain(invalid.map(|count| (count, None, NaiveDate::from_epoch_days(count)))),
+  )
+  .map(drop)
+}
+
+#[test]
+fn signed_epoch_days_round_trip_across_centuries() -> crate::PredicateTest<Vec<DayCountRoundTrip>> {
+  check_day_counts(NaiveDate::from_epoch_days, |day| Some(day.to_epoch_days())).map(drop)
+}
+
+/// Original count, its decoded date, and the re-encoded count.
+type DayCountRoundTrip = (i32, Option<NaiveDate>, Option<i32>);
+
+/// Compare signed epoch counters and their calendar reconstructions over the same range.
+fn check_day_counts(
+  reconstruct: impl Fn(i32) -> Option<NaiveDate>,
+  count_days: impl Fn(NaiveDate) -> Option<i32>,
+) -> crate::CheckedSample<Vec<DayCountRoundTrip>> {
+  let readings = (-9_999_i32..=10_000)
+    .map(|hundred| hundred.saturating_mul(100))
+    .map(|count| {
+      let calendar = reconstruct(count);
+      (count, calendar, calendar.and_then(&count_days))
+    })
+    .collect::<Vec<_>>();
+  strict_test_support::ensure_that(
+    readings,
+    "the reconstructed calendar date preserves the signed day count",
+    |samples| samples.iter().all(|&(expected, _, actual)| actual == Some(expected)),
+  )
+  .map_err(Box::new)
+}
+
+#[test]
+fn test_date_from_weekday_of_month_opt() -> Result<(), DateFailure<(Weekday, u8)>> {
+  let samples = [
+    (Weekday::Tue, 0, None),
+    (Weekday::Wed, 1, Some(1)),
+    (Weekday::Thu, 1, Some(2)),
+    (Weekday::Sun, 1, Some(5)),
+    (Weekday::Mon, 1, Some(6)),
+    (Weekday::Tue, 1, Some(7)),
+    (Weekday::Wed, 2, Some(8)),
+    (Weekday::Sun, 2, Some(12)),
+    (Weekday::Thu, 3, Some(16)),
+    (Weekday::Thu, 4, Some(23)),
+    (Weekday::Thu, 5, Some(30)),
+    (Weekday::Fri, 5, Some(31)),
+    (Weekday::Sat, 5, None),
+  ];
+  check_dates(samples.map(|(weekday, occurrence, expected)| {
+    (
+      (weekday, occurrence),
+      expected.map(|day| (2018, 8, day)),
+      NaiveDate::from_weekday_of_month_opt(2018, 8, weekday, occurrence),
+    )
+  }))
+  .map(drop)
+}
+
+/// Coordinate constructors using the month and day or ordinal in the same civil year.
+type OrdinalConstructors = (Civil, u32, [Option<NaiveDate>; 2]);
+
+#[test]
+fn test_date_fields() -> crate::PredicateTest<Vec<OrdinalConstructors>> {
+  let samples = ORDINAL_DATES.map(|(fields, ordinal)| (fields, ordinal, [calendar_day(fields), NaiveDate::from_yo_opt(fields.0, ordinal)]));
+  strict_test_support::ensure_that(
+    Vec::from(samples),
+    "ordinal and month-day constructors agree on all published fields",
+    |rows| {
+      rows.iter().all(|&(fields, ordinal, [civil, counted])| {
+        civil == counted && civil.is_some_and(|calendar| civil_fields(calendar) == fields && calendar.ordinal() == ordinal)
+      })
+    },
+  )
+  .map(drop)
+  .map_err(Box::new)
+}
+
+/// Civil date, expected weekday, and the native calendar construction.
+type WeekdayReading = (Civil, Weekday, Option<NaiveDate>);
+
+#[test]
+fn test_date_weekday() -> crate::PredicateTest<Vec<WeekdayReading>> {
+  let samples = [
+    ((1582, 10, 15), Weekday::Fri),
+    ((1875, 5, 20), Weekday::Thu),
+    ((2000, 1, 1), Weekday::Sat),
+  ]
+  .map(|(fields, expected)| (fields, expected, calendar_day(fields)));
+  strict_test_support::ensure_that(Vec::from(samples), "historic dates retain their Gregorian weekdays", |rows| {
+    rows
       .iter()
-      {
-        let d = NaiveDate::from_isoywd_opt(year, week, weekday);
-        if let Some(d) = d {
-          assert_eq!(d.weekday(), weekday);
-          let w = d.iso_week();
-          assert_eq!(w.year(), year);
-          assert_eq!(w.week(), week);
-        }
-      }
+      .all(|&(_, expected, actual)| actual.is_some_and(|day| day.weekday() == expected))
+  })
+  .map(drop)
+  .map_err(Box::new)
+}
+
+#[test]
+fn test_date_with_fields() -> Result<(), DateFailure<Civil>> {
+  let leap = calendar_day((2000, 2, 29));
+  let years = [
+    (-400, true),
+    (-100, false),
+    (1600, true),
+    (1900, false),
+    (2000, true),
+    (2001, false),
+    (2004, true),
+    (i32::MAX, false),
+  ]
+  .map(|(year, valid)| {
+    let fields = (year, 2, 29);
+    (fields, valid.then_some(fields), leap.and_then(|clock| clock.with_year(year)))
+  });
+  let april = calendar_day((2000, 4, 30));
+  let months = [
+    (0, false),
+    (1, true),
+    (2, false),
+    (3, true),
+    (4, true),
+    (12, true),
+    (13, false),
+    (u32::MAX, false),
+  ]
+  .map(|(month, valid)| {
+    let fields = (2000, month, 30);
+    (fields, valid.then_some(fields), april.and_then(|clock| clock.with_month(month)))
+  });
+  let february = calendar_day((2000, 2, 8));
+  let days = [(0, false), (1, true), (29, true), (30, false), (u32::MAX, false)].map(|(day, valid)| {
+    let fields = (2000, 2, day);
+    (fields, valid.then_some(fields), february.and_then(|clock| clock.with_day(day)))
+  });
+  check_dates(years.into_iter().chain(months).chain(days)).map(drop)
+}
+
+#[test]
+fn test_date_with_ordinal() -> Result<(), DateFailure<(i32, u32)>> {
+  let samples = [
+    (2000, 0, None),
+    (2000, 1, Some((1, 1))),
+    (2000, 60, Some((2, 29))),
+    (2000, 61, Some((3, 1))),
+    (2000, 366, Some((12, 31))),
+    (2000, 367, None),
+    (2000, OVERSIZED_ORDINAL, None),
+    (1999, 366, None),
+    (1999, u32::MAX, None),
+  ];
+  check_dates(samples.map(|(year, ordinal, md)| {
+    (
+      (year, ordinal),
+      md.map(|(month, day)| (year, month, day)),
+      calendar_day((year, 5, 5)).and_then(|clock| clock.with_ordinal(ordinal)),
+    )
+  }))
+  .map(drop)
+}
+
+/// A year and day counts for January 1 and the preceding December 31.
+type NewYearCounts = (i32, Option<i32>, Option<i32>);
+
+#[test]
+fn test_date_num_days_from_ce() -> crate::PredicateTest<NewYearCounts> {
+  (-9_999_i32..=10_000).try_for_each(|year| {
+    let january = NaiveDate::from_ymd_opt(year, 1, 1).and_then(|day| day.num_days_from_ce());
+    let december = NaiveDate::from_ymd_opt(year.saturating_sub(1), 12, 31).and_then(|day| day.num_days_from_ce());
+    strict_test_support::ensure_that(
+      (year, january, december),
+      "January 1 follows December 31 and year one starts at day one",
+      |&(civil_year, first, previous)| {
+        first.is_some() && first == previous.and_then(|day| day.checked_add(1)) && (civil_year != 1 || first == Some(1))
+      },
+    )
+    .map(drop)
+    .map_err(Box::new)
+  })
+}
+
+#[test]
+fn test_date_to_epoch_days() -> crate::PredicateTest<NewYearCounts> {
+  (-9_999_i32..=10_000).try_for_each(|year| {
+    let first = calendar_day((year, 1, 1)).map(NaiveDate::to_epoch_days);
+    let last = calendar_day((year.saturating_sub(1), 12, 31)).map(NaiveDate::to_epoch_days);
+    strict_test_support::ensure_that(
+      (year, first, last),
+      "New Year's Day immediately follows the previous signed epoch day",
+      |&(current, start, end)| {
+        start.is_some() && start == end.and_then(|count| count.checked_add(1)) && (current != 1970 || start == Some(0))
+      },
+    )
+    .map(drop)
+    .map_err(Box::new)
+  })
+}
+
+#[test]
+fn adjacent_dates_cross_months_years_and_the_leap_day() -> Result<(), DateFailure<Civil>> {
+  let pairs = [
+    ((2014, 5, 6), (2014, 5, 7)),
+    ((2014, 5, 31), (2014, 6, 1)),
+    ((2014, 12, 31), (2015, 1, 1)),
+    ((2016, 2, 28), (2016, 2, 29)),
+    ((2016, 2, 29), (2016, 3, 1)),
+  ];
+  let adjacent = pairs.into_iter().flat_map(|(before, after)| {
+    [
+      (before, Some(after), calendar_day(before).and_then(NaiveDate::succ_opt)),
+      (after, Some(before), calendar_day(after).and_then(NaiveDate::pred_opt)),
+    ]
+  });
+  let extremes = [
+    (civil_fields(NaiveDate::MAX), None, NaiveDate::MAX.succ_opt()),
+    (civil_fields(NaiveDate::MIN), None, NaiveDate::MIN.pred_opt()),
+  ];
+  check_dates(adjacent.chain(extremes)).map(drop)
+}
+
+/// Signed and unsigned calendar shifts and the elapsed time between their endpoints.
+#[derive(Debug)]
+struct ShiftedDay {
+  /// Original calendar date.
+  start:       Option<NaiveDate>,
+  /// Signed displacement before dropping fractional days.
+  span:        Option<TimeDelta>,
+  /// Independently expected Gregorian destination.
+  destination: Option<Civil>,
+  /// Signed addition, subtraction of the negated span and unsigned calendar-day shift.
+  shifted:     [Option<NaiveDate>; 3],
+  /// Whole-day differences in both directions.
+  difference:  Option<(TimeDelta, TimeDelta)>,
+}
+
+impl ShiftedDay {
+  /// Apply a signed count through the unsigned day APIs, including negative displacements.
+  fn by_days(date: NaiveDate, count: i64) -> Option<NaiveDate> {
+    let magnitude = Days::new(count.unsigned_abs());
+    if count.is_negative() {
+      date.checked_sub_days(magnitude)
+    } else {
+      date.checked_add_days(magnitude)
     }
   }
 
-  for year in 2000..2401 {
-    for month in 1..13 {
-      for day in 1..32 {
-        let d = NaiveDate::from_ymd_opt(year, month, day);
-        if let Some(d) = d {
-          let w = d.iso_week();
-          let d_ = NaiveDate::from_isoywd_opt(w.year(), w.week(), d.weekday());
-          assert_eq!(d, d_.unwrap());
-        }
+  /// Compare each shift with the reference destination and check both elapsed durations.
+  #[allow(
+    clippy::single_call_fn,
+    reason = "checks three shift APIs against the same calendar oracle and verifies signed differences in both directions"
+  )]
+  fn agrees(&self) -> bool {
+    let (Some(origin), Some(span)) = (self.start, self.span) else {
+      return false;
+    };
+    if self.shifted.map(|date| date.map(civil_fields)) != [self.destination; 3] {
+      return false;
+    }
+    match (self.destination, self.difference) {
+      (None, None) => true,
+      (Some(end), Some((forward, backward))) => {
+        let inverse = calendar_day(end)
+          .zip(TimeDelta::zero().checked_sub(span))
+          .and_then(|(last, reverse_span)| Self::by_days(last, reverse_span.num_days()));
+        inverse == Some(origin)
+          && Some(forward) == TimeDelta::try_days(span.num_days())
+          && Some(backward) == TimeDelta::zero().checked_sub(forward)
       }
+      _ => false,
     }
   }
 }
 
 #[test]
-fn test_date_from_num_days_from_ce() {
-  let from_ndays_from_ce = NaiveDate::from_num_days_from_ce_opt;
-  assert_eq!(from_ndays_from_ce(1), Some(NaiveDate::from_ymd_opt(1, 1, 1).unwrap()));
-  assert_eq!(from_ndays_from_ce(2), Some(NaiveDate::from_ymd_opt(1, 1, 2).unwrap()));
-  assert_eq!(from_ndays_from_ce(31), Some(NaiveDate::from_ymd_opt(1, 1, 31).unwrap()));
-  assert_eq!(from_ndays_from_ce(32), Some(NaiveDate::from_ymd_opt(1, 2, 1).unwrap()));
-  assert_eq!(from_ndays_from_ce(59), Some(NaiveDate::from_ymd_opt(1, 2, 28).unwrap()));
-  assert_eq!(from_ndays_from_ce(60), Some(NaiveDate::from_ymd_opt(1, 3, 1).unwrap()));
-  assert_eq!(from_ndays_from_ce(365), Some(NaiveDate::from_ymd_opt(1, 12, 31).unwrap()));
-  assert_eq!(from_ndays_from_ce(365 + 1), Some(NaiveDate::from_ymd_opt(2, 1, 1).unwrap()));
-  assert_eq!(from_ndays_from_ce(365 * 2 + 1), Some(NaiveDate::from_ymd_opt(3, 1, 1).unwrap()));
-  assert_eq!(from_ndays_from_ce(365 * 3 + 1), Some(NaiveDate::from_ymd_opt(4, 1, 1).unwrap()));
-  assert_eq!(from_ndays_from_ce(365 * 4 + 2), Some(NaiveDate::from_ymd_opt(5, 1, 1).unwrap()));
-  assert_eq!(from_ndays_from_ce(146097 + 1), Some(NaiveDate::from_ymd_opt(401, 1, 1).unwrap()));
-  assert_eq!(
-    from_ndays_from_ce(146097 * 5 + 1),
-    Some(NaiveDate::from_ymd_opt(2001, 1, 1).unwrap())
-  );
-  assert_eq!(from_ndays_from_ce(719163), Some(NaiveDate::from_ymd_opt(1970, 1, 1).unwrap()));
-  assert_eq!(from_ndays_from_ce(0), Some(NaiveDate::from_ymd_opt(0, 12, 31).unwrap())); // 1 BCE
-  assert_eq!(from_ndays_from_ce(-365), Some(NaiveDate::from_ymd_opt(0, 1, 1).unwrap()));
-  assert_eq!(from_ndays_from_ce(-366), Some(NaiveDate::from_ymd_opt(-1, 12, 31).unwrap())); // 2 BCE
+fn calendar_days_and_signed_spans_agree_on_truncation_and_boundaries() -> Result<(), strict_test_support::PredicateFailure<Vec<ShiftedDay>>>
+{
+  let january = (2014, 1, 1);
+  let origin = (0, 1, 1);
+  let maximum = i64::from(MAX_DAYS_FROM_YEAR_0);
+  let minimum = i64::from(MIN_DAYS_FROM_YEAR_0);
+  let days = [
+    (january, 0, Some(january)),
+    (january, 1, Some((2014, 1, 2))),
+    (january, -1, Some((2013, 12, 31))),
+    (january, 364, Some((2014, 12, 31))),
+    (january, 367, Some((2015, 1, 3))),
+    (january, 1461, Some((2018, 1, 1))),
+    (january, 146_097, Some((2414, 1, 1))),
+    ((-7, 1, 1), 4383, Some((5, 1, 1))),
+    (origin, maximum, Some((MAX_YEAR, 12, 31))),
+    (origin, maximum.saturating_add(1), None),
+    (origin, minimum, Some((MIN_YEAR, 1, 1))),
+    (origin, minimum.saturating_sub(1), None),
+  ];
+  let shifts = days
+    .map(|(start, count, end)| (start, TimeDelta::try_days(count), end))
+    .into_iter()
+    .chain([
+      (january, TimeDelta::try_seconds(86_399), Some(january)),
+      (january, TimeDelta::try_seconds(-86_399), Some(january)),
+      (origin, Some(TimeDelta::MAX), None),
+      (origin, Some(TimeDelta::MIN), None),
+    ]);
+  let observations = shifts
+    .map(|(fields, span, destination)| {
+      let start = calendar_day(fields);
+      let operands = start.zip(span);
+      let shifted = [
+        operands.and_then(|(clock, delta)| clock.checked_add_signed(delta)),
+        operands.and_then(|(clock, delta)| clock.checked_sub_signed(-delta)),
+        operands.and_then(|(clock, delta)| ShiftedDay::by_days(clock, delta.num_days())),
+      ];
+      let difference = start
+        .zip(destination.and_then(calendar_day))
+        .map(|(first, last)| (last.signed_duration_since(first), first.signed_duration_since(last)));
+      ShiftedDay {
+        start,
+        span,
+        destination,
+        shifted,
+        difference,
+      }
+    })
+    .collect();
+  strict_test_support::ensure_that(
+    observations,
+    "signed and whole-day shifts agree, report overflow, and invert to the truncated difference",
+    |rows: &Vec<ShiftedDay>| rows.iter().all(ShiftedDay::agrees),
+  )
+  .map(drop)
+}
 
-  for days in (-9999..10001).map(|x| x * 100) {
-    assert_eq!(from_ndays_from_ce(days).map(|d| d.num_days_from_ce()), Some(days));
-  }
+/// Successive signed shifts and the six overflowing date operators.
+type DateShifts = [Option<NaiveDate>; 10];
 
-  assert_eq!(from_ndays_from_ce(NaiveDate::MIN.num_days_from_ce()), Some(NaiveDate::MIN));
-  assert_eq!(from_ndays_from_ce(NaiveDate::MIN.num_days_from_ce() - 1), None);
-  assert_eq!(from_ndays_from_ce(NaiveDate::MAX.num_days_from_ce()), Some(NaiveDate::MAX));
-  assert_eq!(from_ndays_from_ce(NaiveDate::MAX.num_days_from_ce() + 1), None);
+#[test]
+fn date_operators_chain_checked_shifts_and_report_each_range_boundary()
+-> Result<(), strict_test_support::ComparisonFailure<DateShifts, DateShifts>> {
+  let october = NaiveDate::from_ymd_opt(2016, 10, 1);
+  let forward = october.and_then(|date| date + TimeDelta::try_days(10)?);
+  let november = forward.and_then(|date| date + TimeDelta::try_days(30)?);
+  let backward = forward.and_then(|date| date - TimeDelta::try_days(10)?);
+  let september = backward.and_then(|date| date - TimeDelta::try_days(2)?);
+  let one_day = TimeDelta::try_days(1);
+  let actual = [
+    forward,
+    november,
+    backward,
+    september,
+    one_day.and_then(|span| NaiveDate::MAX + span),
+    one_day.and_then(|span| NaiveDate::MIN - span),
+    NaiveDate::MAX + Days::new(1),
+    NaiveDate::MIN - Days::new(1),
+    NaiveDate::MAX + Months::new(1),
+    NaiveDate::MIN - Months::new(1),
+  ];
+  let expected = [
+    NaiveDate::from_ymd_opt(2016, 10, 11),
+    NaiveDate::from_ymd_opt(2016, 11, 10),
+    october,
+    NaiveDate::from_ymd_opt(2016, 9, 29),
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+  ];
+  strict_test_support::ensure_eq(actual, expected, "signed shifts compose and each date operator reports overflow").map(drop)
+}
 
-  assert_eq!(from_ndays_from_ce(i32::MIN), None);
-  assert_eq!(from_ndays_from_ce(i32::MAX), None);
+/// A date's calendar fields, expected spelling, and the four rendered forms.
+type DateText = (Civil, &'static str, Option<[String; 4]>);
+
+#[test]
+fn test_date_fmt() -> crate::PredicateTest<Vec<DateText>> {
+  let readings = [
+    ((2012, 3, 4), "2012-03-04"),
+    ((0, 3, 4), "0000-03-04"),
+    ((-307, 3, 4), "-0307-03-04"),
+    ((12_345, 3, 4), "+12345-03-04"),
+    ((1234, 5, 6), "1234-05-06"),
+    ((12_345, 6, 7), "+12345-06-07"),
+  ]
+  .map(|(fields, expected)| {
+    let printed = calendar_day(fields).map(|clock| {
+      [
+        clock.to_string(),
+        format!("{clock:?}"),
+        format!("{clock:+30?}"),
+        format!("{clock:30?}"),
+      ]
+    });
+    (fields, expected, printed)
+  });
+  strict_test_support::ensure_that(
+    Vec::from(readings),
+    "ISO date years have the required sign and ignore overall format width",
+    |rows| {
+      rows
+        .iter()
+        .all(|&(_, expected, ref printed)| printed.as_ref().is_some_and(|forms| forms.iter().all(|text| text == expected)))
+    },
+  )
+  .map(drop)
+  .map_err(Box::new)
 }
 
 #[test]
-fn test_date_from_epoch_days() {
-  let from_epoch_days = NaiveDate::from_epoch_days;
-  assert_eq!(from_epoch_days(-719_162), Some(NaiveDate::from_ymd_opt(1, 1, 1).unwrap()));
-  assert_eq!(from_epoch_days(0), Some(NaiveDate::from_ymd_opt(1970, 1, 1).unwrap()));
-  assert_eq!(from_epoch_days(1), Some(NaiveDate::from_ymd_opt(1970, 1, 2).unwrap()));
-  assert_eq!(from_epoch_days(2), Some(NaiveDate::from_ymd_opt(1970, 1, 3).unwrap()));
-  assert_eq!(from_epoch_days(30), Some(NaiveDate::from_ymd_opt(1970, 1, 31).unwrap()));
-  assert_eq!(from_epoch_days(31), Some(NaiveDate::from_ymd_opt(1970, 2, 1).unwrap()));
-  assert_eq!(from_epoch_days(58), Some(NaiveDate::from_ymd_opt(1970, 2, 28).unwrap()));
-  assert_eq!(from_epoch_days(59), Some(NaiveDate::from_ymd_opt(1970, 3, 1).unwrap()));
-  assert_eq!(from_epoch_days(364), Some(NaiveDate::from_ymd_opt(1970, 12, 31).unwrap()));
-  assert_eq!(from_epoch_days(365), Some(NaiveDate::from_ymd_opt(1971, 1, 1).unwrap()));
-  assert_eq!(from_epoch_days(365 * 2), Some(NaiveDate::from_ymd_opt(1972, 1, 1).unwrap()));
-  assert_eq!(from_epoch_days(365 * 3 + 1), Some(NaiveDate::from_ymd_opt(1973, 1, 1).unwrap()));
-  assert_eq!(from_epoch_days(365 * 4 + 1), Some(NaiveDate::from_ymd_opt(1974, 1, 1).unwrap()));
-  assert_eq!(from_epoch_days(13036), Some(NaiveDate::from_ymd_opt(2005, 9, 10).unwrap()));
-  assert_eq!(from_epoch_days(-365), Some(NaiveDate::from_ymd_opt(1969, 1, 1).unwrap()));
-  assert_eq!(from_epoch_days(-366), Some(NaiveDate::from_ymd_opt(1968, 12, 31).unwrap()));
-
-  for days in (-9999..10001).map(|x| x * 100) {
-    assert_eq!(from_epoch_days(days).map(|d| d.to_epoch_days()), Some(days));
-  }
-
-  assert_eq!(from_epoch_days(NaiveDate::MIN.to_epoch_days()), Some(NaiveDate::MIN));
-  assert_eq!(from_epoch_days(NaiveDate::MIN.to_epoch_days() - 1), None);
-  assert_eq!(from_epoch_days(NaiveDate::MAX.to_epoch_days()), Some(NaiveDate::MAX));
-  assert_eq!(from_epoch_days(NaiveDate::MAX.to_epoch_days() + 1), None);
-
-  assert_eq!(from_epoch_days(i32::MIN), None);
-  assert_eq!(from_epoch_days(i32::MAX), None);
-}
-
-#[test]
-fn test_date_from_weekday_of_month_opt() {
-  let ymwd = NaiveDate::from_weekday_of_month_opt;
-  assert_eq!(ymwd(2018, 8, Weekday::Tue, 0), None);
-  assert_eq!(ymwd(2018, 8, Weekday::Wed, 1), Some(NaiveDate::from_ymd_opt(2018, 8, 1).unwrap()));
-  assert_eq!(ymwd(2018, 8, Weekday::Thu, 1), Some(NaiveDate::from_ymd_opt(2018, 8, 2).unwrap()));
-  assert_eq!(ymwd(2018, 8, Weekday::Sun, 1), Some(NaiveDate::from_ymd_opt(2018, 8, 5).unwrap()));
-  assert_eq!(ymwd(2018, 8, Weekday::Mon, 1), Some(NaiveDate::from_ymd_opt(2018, 8, 6).unwrap()));
-  assert_eq!(ymwd(2018, 8, Weekday::Tue, 1), Some(NaiveDate::from_ymd_opt(2018, 8, 7).unwrap()));
-  assert_eq!(ymwd(2018, 8, Weekday::Wed, 2), Some(NaiveDate::from_ymd_opt(2018, 8, 8).unwrap()));
-  assert_eq!(ymwd(2018, 8, Weekday::Sun, 2), Some(NaiveDate::from_ymd_opt(2018, 8, 12).unwrap()));
-  assert_eq!(ymwd(2018, 8, Weekday::Thu, 3), Some(NaiveDate::from_ymd_opt(2018, 8, 16).unwrap()));
-  assert_eq!(ymwd(2018, 8, Weekday::Thu, 4), Some(NaiveDate::from_ymd_opt(2018, 8, 23).unwrap()));
-  assert_eq!(ymwd(2018, 8, Weekday::Thu, 5), Some(NaiveDate::from_ymd_opt(2018, 8, 30).unwrap()));
-  assert_eq!(ymwd(2018, 8, Weekday::Fri, 5), Some(NaiveDate::from_ymd_opt(2018, 8, 31).unwrap()));
-  assert_eq!(ymwd(2018, 8, Weekday::Sat, 5), None);
-}
-
-#[test]
-fn test_date_fields() {
-  fn check(year: i32, month: u32, day: u32, ordinal: u32) {
-    let d1 = NaiveDate::from_ymd_opt(year, month, day).unwrap();
-    assert_eq!(d1.year(), year);
-    assert_eq!(d1.month(), month);
-    assert_eq!(d1.day(), day);
-    assert_eq!(d1.ordinal(), ordinal);
-
-    let d2 = NaiveDate::from_yo_opt(year, ordinal).unwrap();
-    assert_eq!(d2.year(), year);
-    assert_eq!(d2.month(), month);
-    assert_eq!(d2.day(), day);
-    assert_eq!(d2.ordinal(), ordinal);
-
-    assert_eq!(d1, d2);
-  }
-
-  check(2012, 1, 1, 1);
-  check(2012, 1, 2, 2);
-  check(2012, 2, 1, 32);
-  check(2012, 2, 29, 60);
-  check(2012, 3, 1, 61);
-  check(2012, 4, 9, 100);
-  check(2012, 7, 18, 200);
-  check(2012, 10, 26, 300);
-  check(2012, 12, 31, 366);
-
-  check(2014, 1, 1, 1);
-  check(2014, 1, 2, 2);
-  check(2014, 2, 1, 32);
-  check(2014, 2, 28, 59);
-  check(2014, 3, 1, 60);
-  check(2014, 4, 10, 100);
-  check(2014, 7, 19, 200);
-  check(2014, 10, 27, 300);
-  check(2014, 12, 31, 365);
-}
-
-#[test]
-fn test_date_weekday() {
-  assert_eq!(NaiveDate::from_ymd_opt(1582, 10, 15).unwrap().weekday(), Weekday::Fri);
-  // May 20, 1875 = ISO 8601 reference date
-  assert_eq!(NaiveDate::from_ymd_opt(1875, 5, 20).unwrap().weekday(), Weekday::Thu);
-  assert_eq!(NaiveDate::from_ymd_opt(2000, 1, 1).unwrap().weekday(), Weekday::Sat);
-}
-
-#[test]
-fn test_date_with_fields() {
-  let d = NaiveDate::from_ymd_opt(2000, 2, 29).unwrap();
-  assert_eq!(d.with_year(-400), Some(NaiveDate::from_ymd_opt(-400, 2, 29).unwrap()));
-  assert_eq!(d.with_year(-100), None);
-  assert_eq!(d.with_year(1600), Some(NaiveDate::from_ymd_opt(1600, 2, 29).unwrap()));
-  assert_eq!(d.with_year(1900), None);
-  assert_eq!(d.with_year(2000), Some(NaiveDate::from_ymd_opt(2000, 2, 29).unwrap()));
-  assert_eq!(d.with_year(2001), None);
-  assert_eq!(d.with_year(2004), Some(NaiveDate::from_ymd_opt(2004, 2, 29).unwrap()));
-  assert_eq!(d.with_year(i32::MAX), None);
-
-  let d = NaiveDate::from_ymd_opt(2000, 4, 30).unwrap();
-  assert_eq!(d.with_month(0), None);
-  assert_eq!(d.with_month(1), Some(NaiveDate::from_ymd_opt(2000, 1, 30).unwrap()));
-  assert_eq!(d.with_month(2), None);
-  assert_eq!(d.with_month(3), Some(NaiveDate::from_ymd_opt(2000, 3, 30).unwrap()));
-  assert_eq!(d.with_month(4), Some(NaiveDate::from_ymd_opt(2000, 4, 30).unwrap()));
-  assert_eq!(d.with_month(12), Some(NaiveDate::from_ymd_opt(2000, 12, 30).unwrap()));
-  assert_eq!(d.with_month(13), None);
-  assert_eq!(d.with_month(u32::MAX), None);
-
-  let d = NaiveDate::from_ymd_opt(2000, 2, 8).unwrap();
-  assert_eq!(d.with_day(0), None);
-  assert_eq!(d.with_day(1), Some(NaiveDate::from_ymd_opt(2000, 2, 1).unwrap()));
-  assert_eq!(d.with_day(29), Some(NaiveDate::from_ymd_opt(2000, 2, 29).unwrap()));
-  assert_eq!(d.with_day(30), None);
-  assert_eq!(d.with_day(u32::MAX), None);
-}
-
-#[test]
-fn test_date_with_ordinal() {
-  let d = NaiveDate::from_ymd_opt(2000, 5, 5).unwrap();
-  assert_eq!(d.with_ordinal(0), None);
-  assert_eq!(d.with_ordinal(1), Some(NaiveDate::from_ymd_opt(2000, 1, 1).unwrap()));
-  assert_eq!(d.with_ordinal(60), Some(NaiveDate::from_ymd_opt(2000, 2, 29).unwrap()));
-  assert_eq!(d.with_ordinal(61), Some(NaiveDate::from_ymd_opt(2000, 3, 1).unwrap()));
-  assert_eq!(d.with_ordinal(366), Some(NaiveDate::from_ymd_opt(2000, 12, 31).unwrap()));
-  assert_eq!(d.with_ordinal(367), None);
-  assert_eq!(d.with_ordinal((1 << 28) | 60), None);
-  let d = NaiveDate::from_ymd_opt(1999, 5, 5).unwrap();
-  assert_eq!(d.with_ordinal(366), None);
-  assert_eq!(d.with_ordinal(u32::MAX), None);
-}
-
-#[test]
-fn test_date_num_days_from_ce() {
-  assert_eq!(NaiveDate::from_ymd_opt(1, 1, 1).unwrap().num_days_from_ce(), 1);
-
-  for year in -9999..10001 {
-    assert_eq!(
-      NaiveDate::from_ymd_opt(year, 1, 1).unwrap().num_days_from_ce(),
-      NaiveDate::from_ymd_opt(year - 1, 12, 31).unwrap().num_days_from_ce() + 1
-    );
-  }
-}
-
-#[test]
-fn test_date_to_epoch_days() {
-  assert_eq!(NaiveDate::from_ymd_opt(1970, 1, 1).unwrap().to_epoch_days(), 0);
-
-  for year in -9999..10001 {
-    assert_eq!(
-      NaiveDate::from_ymd_opt(year, 1, 1).unwrap().to_epoch_days(),
-      NaiveDate::from_ymd_opt(year - 1, 12, 31).unwrap().to_epoch_days() + 1
-    );
-  }
-}
-
-#[test]
-fn test_date_succ() {
-  let ymd = |y, m, d| NaiveDate::from_ymd_opt(y, m, d).unwrap();
-  assert_eq!(ymd(2014, 5, 6).succ_opt(), Some(ymd(2014, 5, 7)));
-  assert_eq!(ymd(2014, 5, 31).succ_opt(), Some(ymd(2014, 6, 1)));
-  assert_eq!(ymd(2014, 12, 31).succ_opt(), Some(ymd(2015, 1, 1)));
-  assert_eq!(ymd(2016, 2, 28).succ_opt(), Some(ymd(2016, 2, 29)));
-  assert_eq!(ymd(NaiveDate::MAX.year(), 12, 31).succ_opt(), None);
-}
-
-#[test]
-fn test_date_pred() {
-  let ymd = |y, m, d| NaiveDate::from_ymd_opt(y, m, d).unwrap();
-  assert_eq!(ymd(2016, 3, 1).pred_opt(), Some(ymd(2016, 2, 29)));
-  assert_eq!(ymd(2015, 1, 1).pred_opt(), Some(ymd(2014, 12, 31)));
-  assert_eq!(ymd(2014, 6, 1).pred_opt(), Some(ymd(2014, 5, 31)));
-  assert_eq!(ymd(2014, 5, 7).pred_opt(), Some(ymd(2014, 5, 6)));
-  assert_eq!(ymd(NaiveDate::MIN.year(), 1, 1).pred_opt(), None);
-}
-
-#[test]
-fn test_date_checked_add_signed() {
-  fn check(lhs: Option<NaiveDate>, delta: TimeDelta, rhs: Option<NaiveDate>) {
-    assert_eq!(lhs.unwrap().checked_add_signed(delta), rhs);
-    assert_eq!(lhs.unwrap().checked_sub_signed(-delta), rhs);
-  }
-  let ymd = NaiveDate::from_ymd_opt;
-
-  check(ymd(2014, 1, 1), TimeDelta::zero(), ymd(2014, 1, 1));
-  check(ymd(2014, 1, 1), TimeDelta::try_seconds(86399).unwrap(), ymd(2014, 1, 1));
-  // always round towards zero
-  check(ymd(2014, 1, 1), TimeDelta::try_seconds(-86399).unwrap(), ymd(2014, 1, 1));
-  check(ymd(2014, 1, 1), TimeDelta::try_days(1).unwrap(), ymd(2014, 1, 2));
-  check(ymd(2014, 1, 1), TimeDelta::try_days(-1).unwrap(), ymd(2013, 12, 31));
-  check(ymd(2014, 1, 1), TimeDelta::try_days(364).unwrap(), ymd(2014, 12, 31));
-  check(ymd(2014, 1, 1), TimeDelta::try_days(365 * 4 + 1).unwrap(), ymd(2018, 1, 1));
-  check(ymd(2014, 1, 1), TimeDelta::try_days(365 * 400 + 97).unwrap(), ymd(2414, 1, 1));
-
-  check(ymd(-7, 1, 1), TimeDelta::try_days(365 * 12 + 3).unwrap(), ymd(5, 1, 1));
-
-  // overflow check
-  check(
-    ymd(0, 1, 1),
-    TimeDelta::try_days(MAX_DAYS_FROM_YEAR_0 as i64).unwrap(),
-    ymd(MAX_YEAR, 12, 31),
-  );
-  check(ymd(0, 1, 1), TimeDelta::try_days(MAX_DAYS_FROM_YEAR_0 as i64 + 1).unwrap(), None);
-  check(ymd(0, 1, 1), TimeDelta::MAX, None);
-  check(
-    ymd(0, 1, 1),
-    TimeDelta::try_days(MIN_DAYS_FROM_YEAR_0 as i64).unwrap(),
-    ymd(MIN_YEAR, 1, 1),
-  );
-  check(ymd(0, 1, 1), TimeDelta::try_days(MIN_DAYS_FROM_YEAR_0 as i64 - 1).unwrap(), None);
-  check(ymd(0, 1, 1), TimeDelta::MIN, None);
-}
-
-#[test]
-fn test_date_signed_duration_since() {
-  fn check(lhs: Option<NaiveDate>, rhs: Option<NaiveDate>, delta: TimeDelta) {
-    assert_eq!(lhs.unwrap().signed_duration_since(rhs.unwrap()), delta);
-    assert_eq!(rhs.unwrap().signed_duration_since(lhs.unwrap()), -delta);
-  }
-  let ymd = NaiveDate::from_ymd_opt;
-
-  check(ymd(2014, 1, 1), ymd(2014, 1, 1), TimeDelta::zero());
-  check(ymd(2014, 1, 2), ymd(2014, 1, 1), TimeDelta::try_days(1).unwrap());
-  check(ymd(2014, 12, 31), ymd(2014, 1, 1), TimeDelta::try_days(364).unwrap());
-  check(ymd(2015, 1, 3), ymd(2014, 1, 1), TimeDelta::try_days(365 + 2).unwrap());
-  check(ymd(2018, 1, 1), ymd(2014, 1, 1), TimeDelta::try_days(365 * 4 + 1).unwrap());
-  check(ymd(2414, 1, 1), ymd(2014, 1, 1), TimeDelta::try_days(365 * 400 + 97).unwrap());
-
-  check(
-    ymd(MAX_YEAR, 12, 31),
-    ymd(0, 1, 1),
-    TimeDelta::try_days(MAX_DAYS_FROM_YEAR_0 as i64).unwrap(),
-  );
-  check(
-    ymd(MIN_YEAR, 1, 1),
-    ymd(0, 1, 1),
-    TimeDelta::try_days(MIN_DAYS_FROM_YEAR_0 as i64).unwrap(),
-  );
-}
-
-#[test]
-fn test_date_add_days() {
-  fn check(lhs: Option<NaiveDate>, days: Days, rhs: Option<NaiveDate>) {
-    assert_eq!(lhs.unwrap().checked_add_days(days), rhs);
-  }
-  let ymd = NaiveDate::from_ymd_opt;
-
-  check(ymd(2014, 1, 1), Days::new(0), ymd(2014, 1, 1));
-  // always round towards zero
-  check(ymd(2014, 1, 1), Days::new(1), ymd(2014, 1, 2));
-  check(ymd(2014, 1, 1), Days::new(364), ymd(2014, 12, 31));
-  check(ymd(2014, 1, 1), Days::new(365 * 4 + 1), ymd(2018, 1, 1));
-  check(ymd(2014, 1, 1), Days::new(365 * 400 + 97), ymd(2414, 1, 1));
-
-  check(ymd(-7, 1, 1), Days::new(365 * 12 + 3), ymd(5, 1, 1));
-
-  // overflow check
-  check(
-    ymd(0, 1, 1),
-    Days::new(MAX_DAYS_FROM_YEAR_0.try_into().unwrap()),
-    ymd(MAX_YEAR, 12, 31),
-  );
-  check(ymd(0, 1, 1), Days::new(u64::try_from(MAX_DAYS_FROM_YEAR_0).unwrap() + 1), None);
-}
-
-#[test]
-fn test_date_sub_days() {
-  fn check(lhs: Option<NaiveDate>, days: Days, rhs: Option<NaiveDate>) {
-    assert_eq!(lhs.unwrap().checked_sub_days(days), rhs);
-  }
-  let ymd = NaiveDate::from_ymd_opt;
-
-  check(ymd(2014, 1, 1), Days::new(0), ymd(2014, 1, 1));
-  check(ymd(2014, 1, 2), Days::new(1), ymd(2014, 1, 1));
-  check(ymd(2014, 12, 31), Days::new(364), ymd(2014, 1, 1));
-  check(ymd(2015, 1, 3), Days::new(365 + 2), ymd(2014, 1, 1));
-  check(ymd(2018, 1, 1), Days::new(365 * 4 + 1), ymd(2014, 1, 1));
-  check(ymd(2414, 1, 1), Days::new(365 * 400 + 97), ymd(2014, 1, 1));
-
-  check(
-    ymd(MAX_YEAR, 12, 31),
-    Days::new(MAX_DAYS_FROM_YEAR_0.try_into().unwrap()),
-    ymd(0, 1, 1),
-  );
-  check(
-    ymd(0, 1, 1),
-    Days::new((-MIN_DAYS_FROM_YEAR_0).try_into().unwrap()),
-    ymd(MIN_YEAR, 1, 1),
-  );
-}
-
-#[test]
-fn test_date_addassignment() {
-  let ymd = |y, m, d| NaiveDate::from_ymd_opt(y, m, d).unwrap();
-  let mut date = ymd(2016, 10, 1);
-  date += TimeDelta::try_days(10).unwrap();
-  assert_eq!(date, ymd(2016, 10, 11));
-  date += TimeDelta::try_days(30).unwrap();
-  assert_eq!(date, ymd(2016, 11, 10));
-}
-
-#[test]
-fn test_date_subassignment() {
-  let ymd = |y, m, d| NaiveDate::from_ymd_opt(y, m, d).unwrap();
-  let mut date = ymd(2016, 10, 11);
-  date -= TimeDelta::try_days(10).unwrap();
-  assert_eq!(date, ymd(2016, 10, 1));
-  date -= TimeDelta::try_days(2).unwrap();
-  assert_eq!(date, ymd(2016, 9, 29));
-}
-
-#[test]
-fn test_date_fmt() {
-  assert_eq!(format!("{:?}", NaiveDate::from_ymd_opt(2012, 3, 4).unwrap()), "2012-03-04");
-  assert_eq!(format!("{:?}", NaiveDate::from_ymd_opt(0, 3, 4).unwrap()), "0000-03-04");
-  assert_eq!(format!("{:?}", NaiveDate::from_ymd_opt(-307, 3, 4).unwrap()), "-0307-03-04");
-  assert_eq!(format!("{:?}", NaiveDate::from_ymd_opt(12345, 3, 4).unwrap()), "+12345-03-04");
-
-  assert_eq!(NaiveDate::from_ymd_opt(2012, 3, 4).unwrap().to_string(), "2012-03-04");
-  assert_eq!(NaiveDate::from_ymd_opt(0, 3, 4).unwrap().to_string(), "0000-03-04");
-  assert_eq!(NaiveDate::from_ymd_opt(-307, 3, 4).unwrap().to_string(), "-0307-03-04");
-  assert_eq!(NaiveDate::from_ymd_opt(12345, 3, 4).unwrap().to_string(), "+12345-03-04");
-
-  // the format specifier should have no effect on `NaiveTime`
-  assert_eq!(format!("{:+30?}", NaiveDate::from_ymd_opt(1234, 5, 6).unwrap()), "1234-05-06");
-  assert_eq!(format!("{:30?}", NaiveDate::from_ymd_opt(12345, 6, 7).unwrap()), "+12345-06-07");
-}
-
-#[test]
-fn test_date_from_str() {
-  // valid cases
+fn test_date_from_str() -> Result<(), TextFailure<NaiveDate>> {
   let valid = [
     "-0000000123456-1-2", "    -123456 - 1 - 2    ", "-12345-1-2", "-1234-12-31", "-7-6-5", "350-2-28", "360-02-29", "0360-02-29",
     "2015-2 -18", "2015-02-18", "+70-2-18", "+70000-2-18", "+00007-2-18",
   ];
-  for &s in &valid {
-    eprintln!("test_date_from_str valid {s:?}");
-    let d = match s.parse::<NaiveDate>() {
-      Ok(d) => d,
-      Err(e) => panic!("parsing `{s}` has failed: {e}"),
-    };
-    eprintln!("d {d:?} (NaiveDate)");
-    let s_ = format!("{d:?}");
-    eprintln!("s_ {s_:?}");
-    // `s` and `s_` may differ, but `s.parse()` and `s_.parse()` must be same
-    let d_ = match s_.parse::<NaiveDate>() {
-      Ok(d) => d,
-      Err(e) => {
-        panic!("`{s}` is parsed into `{d:?}`, but reparsing that has failed: {e}")
-      }
-    };
-    eprintln!("d_ {d_:?} (NaiveDate)");
-    assert!(d == d_, "`{s}` is parsed into `{d:?}`, but reparsed result `{d_:?}` does not match");
-  }
-
-  // some invalid cases
-  // since `ParseErrorKind` is private, all we can do is to check if there was an error
   let invalid = [
     "",                     // empty
     "x",                    // invalid
@@ -714,84 +853,114 @@ fn test_date_from_str() {
     "2014-13-57",           // invalid month, day
     "9999999-9-9",          // invalid year (out of bounds)
   ];
-  for &s in &invalid {
-    eprintln!("test_date_from_str invalid {s:?}");
-    assert!(s.parse::<NaiveDate>().is_err());
-  }
+  text_round_trips::<NaiveDate>(&valid, &invalid).map(drop)
+}
+
+/// Source, pattern, expected coordinates, and native parsed date or error.
+type ParsedDate = (&'static str, &'static str, Option<Civil>, crate::ParseResult<NaiveDate>);
+
+#[test]
+fn test_date_parse_from_str() -> crate::PredicateTest<Vec<ParsedDate>> {
+  let examples = [
+    ("2014-5-7T12:34:56+09:30", "%Y-%m-%dT%H:%M:%S%z", Some((2014, 5, 7))),
+    ("2015-W06-1=2015-033 Q1", "%G-W%V-%u = %Y-%j Q%q", Some((2015, 2, 2))),
+    ("Fri, 09 Aug 13", "%a, %d %b %y", Some((2013, 8, 9))),
+    ("Sat, 09 Aug 2013", "%a, %d %b %Y", None),
+    ("2014-57", "%Y-%m-%d", None),
+    ("2014", "%Y", None),
+    ("2014-5-7 Q3", "%Y-%m-%d Q%q", None),
+    ("2020-01-0", "%Y-%W-%w", Some((2020, 1, 12))),
+    ("2019-01-0", "%Y-%W-%w", Some((2019, 1, 13))),
+  ];
+  let readings = examples.map(|(text, pattern, expected)| (text, pattern, expected, NaiveDate::parse_from_str(text, pattern)));
+  strict_test_support::ensure_that(
+    Vec::from(readings),
+    "calendar fields must agree while time and offset are ignored",
+    |rows| {
+      rows
+        .iter()
+        .all(|&(_, _, expected, parsed)| parsed.ok().map(civil_fields) == expected)
+    },
+  )
+  .map(drop)
+  .map_err(Box::new)
 }
 
 #[test]
-fn test_date_parse_from_str() {
-  let ymd = |y, m, d| NaiveDate::from_ymd_opt(y, m, d).unwrap();
-  assert_eq!(
-    NaiveDate::parse_from_str("2014-5-7T12:34:56+09:30", "%Y-%m-%dT%H:%M:%S%z"),
-    Ok(ymd(2014, 5, 7))
-  ); // ignore time and offset
-  assert_eq!(
-    NaiveDate::parse_from_str("2015-W06-1=2015-033 Q1", "%G-W%V-%u = %Y-%j Q%q"),
-    Ok(ymd(2015, 2, 2))
-  );
-  assert_eq!(NaiveDate::parse_from_str("Fri, 09 Aug 13", "%a, %d %b %y"), Ok(ymd(2013, 8, 9)));
-  assert!(NaiveDate::parse_from_str("Sat, 09 Aug 2013", "%a, %d %b %Y").is_err());
-  assert!(NaiveDate::parse_from_str("2014-57", "%Y-%m-%d").is_err());
-  assert!(NaiveDate::parse_from_str("2014", "%Y").is_err()); // insufficient
-
-  assert!(NaiveDate::parse_from_str("2014-5-7 Q3", "%Y-%m-%d Q%q").is_err()); // mismatched quarter
-
-  assert_eq!(
-    NaiveDate::parse_from_str("2020-01-0", "%Y-%W-%w").ok(),
-    NaiveDate::from_ymd_opt(2020, 1, 12),
-  );
-
-  assert_eq!(
-    NaiveDate::parse_from_str("2019-01-0", "%Y-%W-%w").ok(),
-    NaiveDate::from_ymd_opt(2019, 1, 13),
-  );
+fn iterators_stop_at_both_calendar_limits() -> crate::PredicateTest<Option<[Vec<NaiveDate>; 4]>> {
+  let paths: Option<[Vec<NaiveDate>; 4]> = (|| {
+    Some([
+      NaiveDate::from_ymd_opt(MAX_YEAR, 12, 29)?.iter_days().take(4).collect(),
+      NaiveDate::from_ymd_opt(MIN_YEAR, 1, 3)?.iter_days().rev().take(4).collect(),
+      NaiveDate::from_ymd_opt(MAX_YEAR, 12, 12)?.iter_weeks().take(4).collect(),
+      NaiveDate::from_ymd_opt(MIN_YEAR, 1, 15)?.iter_weeks().rev().take(4).collect(),
+    ])
+  })();
+  let endpoints = [
+    [(MAX_YEAR, 12, 29), (MAX_YEAR, 12, 30)],
+    [(MIN_YEAR, 1, 3), (MIN_YEAR, 1, 2)],
+    [(MAX_YEAR, 12, 12), (MAX_YEAR, 12, 19)],
+    [(MIN_YEAR, 1, 15), (MIN_YEAR, 1, 8)],
+  ];
+  strict_test_support::ensure_that(
+    paths,
+    "day and week iterators yield each representable step and then stop",
+    |read| {
+      read.as_ref().is_some_and(|walks| {
+        walks.iter().zip(endpoints).all(|(walk, expected)| {
+          walk.len() == expected.len()
+            && walk
+              .iter()
+              .zip(expected)
+              .all(|(day, (year, month, number))| Some(*day) == NaiveDate::from_ymd_opt(year, month, number))
+        })
+      })
+    },
+  )
+  .map(drop)
+  .map_err(Box::new)
 }
 
+/// A forward iterator's lower and upper bound at the full and short calendar ranges.
+type CalendarHints = [(usize, Option<usize>); 4];
+
 #[test]
-fn test_day_iterator_limit() {
-  assert_eq!(NaiveDate::from_ymd_opt(MAX_YEAR, 12, 29).unwrap().iter_days().take(4).count(), 2);
-  assert_eq!(
-    NaiveDate::from_ymd_opt(MIN_YEAR, 1, 3)
-      .unwrap()
-      .iter_days()
-      .rev()
-      .take(4)
-      .count(),
-    2
-  );
+fn forward_size_hints_preserve_the_platform_length_limit() -> crate::ComparisonTest<Option<CalendarHints>> {
+  let actual = NaiveDate::MAX.checked_sub_days(Days::new(8)).map(|near| {
+    [
+      near.iter_days().size_hint(),
+      near.iter_weeks().size_hint(),
+      NaiveDate::MIN.iter_days().size_hint(),
+      NaiveDate::MIN.iter_weeks().size_hint(),
+    ]
+  });
+  let full_days = NaiveDate::MAX.to_epoch_days().abs_diff(NaiveDate::MIN.to_epoch_days());
+  let expected =
+    [8, 1, full_days, full_days.div_euclid(7)].map(|steps| usize::try_from(steps).map_or((usize::MAX, None), |count| (count, Some(count))));
+  strict_test_support::ensure_eq(
+    actual,
+    Some(expected),
+    "every representable length is exact and an oversized bound never wraps",
+  )
+  .map(drop)
+  .map_err(Box::new)
 }
 
-#[test]
-fn test_week_iterator_limit() {
-  assert_eq!(NaiveDate::from_ymd_opt(MAX_YEAR, 12, 12).unwrap().iter_weeks().take(4).count(), 2);
-  assert_eq!(
-    NaiveDate::from_ymd_opt(MIN_YEAR, 1, 15)
-      .unwrap()
-      .iter_weeks()
-      .rev()
-      .take(4)
-      .count(),
-    2
-  );
-}
+/// The date, chosen weekday origin, observed week number and expected numerical range.
+type WeekNumber = (Option<NaiveDate>, Weekday, Option<i32>, RangeInclusive<i32>);
 
 #[test]
-fn test_weeks_from() {
-  // tests per: https://github.com/chronotope/chrono/issues/961
-  // these internally use `weeks_from` via the parsing infrastructure
-  assert_eq!(
-    NaiveDate::parse_from_str("2020-01-0", "%Y-%W-%w").ok(),
-    NaiveDate::from_ymd_opt(2020, 1, 12),
-  );
-  assert_eq!(
-    NaiveDate::parse_from_str("2019-01-0", "%Y-%W-%w").ok(),
-    NaiveDate::from_ymd_opt(2019, 1, 13),
-  );
-
-  // direct tests
-  for (y, starts_on) in &[
+fn test_weeks_from() -> Result<(), strict_test_support::PredicateFailure<WeekNumber>> {
+  let weekdays = Weekday::MONDAY_FIRST;
+  let check = |calendar_day: Option<NaiveDate>, origin, expected| {
+    let observed = calendar_day.map(|day| day.weeks_from(origin));
+    strict_test_support::ensure_that(
+      (calendar_day, origin, observed, expected),
+      "week number relative to the selected weekday",
+      |reading: &WeekNumber| reading.2.is_some_and(|week| reading.3.contains(&week)),
+    )
+  };
+  for (year, starts_on) in [
     (2019, Weekday::Tue),
     (2020, Weekday::Wed),
     (2021, Weekday::Fri),
@@ -801,146 +970,110 @@ fn test_weeks_from() {
     (2025, Weekday::Wed),
     (2026, Weekday::Thu),
   ] {
-    for day in &[
-      Weekday::Mon,
-      Weekday::Tue,
-      Weekday::Wed,
-      Weekday::Thu,
-      Weekday::Fri,
-      Weekday::Sat,
-      Weekday::Sun,
-    ] {
-      assert_eq!(
-        NaiveDate::from_ymd_opt(*y, 1, 1).map(|d| d.weeks_from(*day)),
-        Some(if day == starts_on { 1 } else { 0 })
-      );
-
-      // last day must always be in week 52 or 53
-      assert!([52, 53].contains(&NaiveDate::from_ymd_opt(*y, 12, 31).unwrap().weeks_from(*day)),);
+    for origin in weekdays {
+      let first = i32::from(origin == starts_on);
+      check(NaiveDate::from_ymd_opt(year, 1, 1), origin, first..=first).map(drop)?;
+      check(NaiveDate::from_ymd_opt(year, 12, 31), origin, 52..=53).map(drop)?;
     }
   }
-
-  let base = NaiveDate::from_ymd_opt(2019, 1, 1).unwrap();
-
-  // 400 years covers all year types
-  for day in &[
-    Weekday::Mon,
-    Weekday::Tue,
-    Weekday::Wed,
-    Weekday::Thu,
-    Weekday::Fri,
-    Weekday::Sat,
-    Weekday::Sun,
-  ] {
-    // must always be below 54
-    for dplus in 1..(400 * 366) {
-      assert!((base + Days::new(dplus)).weeks_from(*day) < 54)
+  let base = NaiveDate::from_ymd_opt(2019, 1, 1);
+  for origin in weekdays {
+    for displacement in 1..146_400 {
+      check(base.and_then(|day| day + Days::new(displacement)), origin, 0..=53).map(drop)?;
     }
   }
+  Ok(())
 }
 
 #[test]
-fn test_with_0_overflow() {
-  let dt = NaiveDate::from_ymd_opt(2023, 4, 18).unwrap();
-  assert!(dt.with_month0(4294967295).is_none());
-  assert!(dt.with_day0(4294967295).is_none());
-  assert!(dt.with_ordinal0(4294967295).is_none());
+fn test_with_0_overflow() -> crate::PredicateTest<Option<[Option<NaiveDate>; 3]>> {
+  let readings = calendar_day((2023, 4, 18)).map(|clock| {
+    [
+      clock.with_month0(u32::MAX),
+      clock.with_day0(u32::MAX),
+      clock.with_ordinal0(u32::MAX),
+    ]
+  });
+  strict_test_support::ensure_that(readings, "each zero-based setter rejects the maximum unsigned count", |results| {
+    *results == Some([None; 3])
+  })
+  .map(drop)
+  .map_err(Box::new)
 }
 
+/// Civil year, its first day, and its date at ordinal 366 when present.
+type LeapYearDates = (i32, Option<NaiveDate>, Option<NaiveDate>);
+
 #[test]
-fn test_leap_year() {
-  for year in 0..=MAX_YEAR {
-    let date = NaiveDate::from_ymd_opt(year, 1, 1).unwrap();
-    let is_leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
-    assert_eq!(date.leap_year(), is_leap);
-    assert_eq!(date.leap_year(), date.with_ordinal(366).is_some());
-  }
+fn test_leap_year() -> crate::PredicateTest<LeapYearDates> {
+  (0..=MAX_YEAR).try_for_each(|year| {
+    let start = calendar_day((year, 1, 1));
+    let final_ordinal = start.and_then(|first| first.with_ordinal(366));
+    let expected = year.rem_euclid(4) == 0 && (year.rem_euclid(100) != 0 || year.rem_euclid(400) == 0);
+    strict_test_support::ensure_that(
+      (year, start, final_ordinal),
+      "Gregorian divisibility agrees with leap-year flags and ordinal 366",
+      |&(_, calendar, end)| calendar.is_some_and(|first| first.leap_year() == expected && expected == end.is_some()),
+    )
+    .map(drop)
+    .map_err(Box::new)
+  })
 }
 
-#[test]
-fn test_date_yearflags() {
-  for (year, year_flags, _) in YEAR_FLAGS {
-    assert_eq!(NaiveDate::from_yo_opt(year, 1).unwrap().year_flags(), year_flags);
-  }
-}
+/// A calendar year and ordinal, its independent weekday and class, and the packed round trip.
+type OrdinalReading = (i32, u32, YearFlags, Weekday, Option<NaiveDate>, Option<NaiveDate>);
 
 #[test]
-fn test_weekday_with_yearflags() {
-  for (year, year_flags, first_weekday) in YEAR_FLAGS {
-    let first_day_of_year = NaiveDate::from_yo_opt(year, 1).unwrap();
-    dbg!(year);
-    assert_eq!(first_day_of_year.year_flags(), year_flags);
-    assert_eq!(first_day_of_year.weekday(), first_weekday);
-
-    let mut prev = first_day_of_year.weekday();
-    for ordinal in 2u32..=year_flags.ndays() {
-      let date = NaiveDate::from_yo_opt(year, ordinal).unwrap();
-      let expected = prev.succ();
-      assert_eq!(date.weekday(), expected);
-      prev = expected;
+fn weekdays_and_iso_weeks_cover_every_dominical_class() -> crate::PredicateTest<OrdinalReading> {
+  let matches_ordinal = |&(_, number, class, weekday, clock, actual): &OrdinalReading| {
+    let Some(day) = clock else { return false };
+    actual == clock
+      && day.year_flags() == class
+      && day.weekday() == weekday
+      && day.ordinal() == number
+      && (number != 4 || day.iso_week().week() == 1)
+  };
+  for (year, flags, first_weekday, ..) in YEAR_CLASSES {
+    let mut expected_weekday = first_weekday;
+    for ordinal in 1..=flags.ndays() {
+      let original = NaiveDate::from_yo_opt(year, ordinal);
+      let rebuilt = original.and_then(|calendar| NaiveDate::from_mdf(calendar.year(), calendar.mdf()));
+      strict_test_support::ensure_that(
+        (year, ordinal, flags, expected_weekday, original, rebuilt),
+        "month, day, ordinal, weekday and January 4's ISO week agree in all fourteen year classes",
+        matches_ordinal,
+      )
+      .map(drop)?;
+      expected_weekday = expected_weekday.succ();
     }
   }
+  Ok(())
 }
-
-#[test]
-fn test_isoweekdate_with_yearflags() {
-  for (year, year_flags, _) in YEAR_FLAGS {
-    // January 4 should be in the first week
-    let jan4 = NaiveDate::from_ymd_opt(year, 1, 4).unwrap();
-    let iso_week = jan4.iso_week();
-    assert_eq!(jan4.year_flags(), year_flags);
-    assert_eq!(iso_week.week(), 1);
-  }
-}
-
-#[test]
-fn test_date_to_mdf_to_date() {
-  for (year, year_flags, _) in YEAR_FLAGS {
-    for ordinal in 1..=year_flags.ndays() {
-      let date = NaiveDate::from_yo_opt(year, ordinal).unwrap();
-      assert_eq!(date, NaiveDate::from_mdf(date.year(), date.mdf()).unwrap());
-    }
-  }
-}
-
-// Used for testing some methods with all combinations of `YearFlags`.
-// (year, flags, first weekday of year)
-const YEAR_FLAGS: [(i32, YearFlags, Weekday); 14] = [
-  (2006, A, Weekday::Sun),
-  (2005, B, Weekday::Sat),
-  (2010, C, Weekday::Fri),
-  (2009, D, Weekday::Thu),
-  (2003, E, Weekday::Wed),
-  (2002, F, Weekday::Tue),
-  (2001, G, Weekday::Mon),
-  (2012, AG, Weekday::Sun),
-  (2000, BA, Weekday::Sat),
-  (2016, CB, Weekday::Fri),
-  (2004, DC, Weekday::Thu),
-  (2020, ED, Weekday::Wed),
-  (2008, FE, Weekday::Tue),
-  (2024, GF, Weekday::Mon),
-];
 
 #[test]
 #[cfg(feature = "rkyv-validation")]
-fn test_rkyv_validation() {
-  let date_min = NaiveDate::MIN;
-  assert_eq!(crate::rkyv_test::roundtrip(&date_min).unwrap(), date_min);
-
-  let date_max = NaiveDate::MAX;
-  assert_eq!(crate::rkyv_test::roundtrip(&date_max).unwrap(), date_max);
+fn test_rkyv_validation() -> Result<(), ArchiveFailure<NaiveDate, 2>> {
+  check_archives([NaiveDate::MIN, NaiveDate::MAX], PartialEq::eq).map(drop)
 }
 
-//   MAX_YEAR-12-31 minus 0000-01-01
-// = (MAX_YEAR-12-31 minus 0000-12-31) + (0000-12-31 - 0000-01-01)
-// = MAX_YEAR * 365 + (# of leap years from 0001 to MAX_YEAR) + 365
-// = (MAX_YEAR + 1) * 365 + (# of leap years from 0001 to MAX_YEAR)
-const MAX_DAYS_FROM_YEAR_0: i32 = (MAX_YEAR + 1) * 365 + MAX_YEAR / 4 - MAX_YEAR / 100 + MAX_YEAR / 400;
+/// An ordinal with the same low bits as day 60, but outside every supported year.
+const OVERSIZED_ORDINAL: u32 = 0x1000_003c;
 
-//   MIN_YEAR-01-01 minus 0000-01-01
-// = MIN_YEAR * 365 + (# of leap years from MIN_YEAR to 0000)
-const MIN_DAYS_FROM_YEAR_0: i32 = MIN_YEAR * 365 + MIN_YEAR / 4 - MIN_YEAR / 100 + MIN_YEAR / 400;
+/// Count ordinary and leap days in years 1 through the supplied positive year, inclusive.
+const fn gregorian_days_through(year: i32) -> i32 {
+  year
+    .saturating_mul(365)
+    .saturating_add(year.div_euclid(4))
+    .saturating_sub(year.div_euclid(100))
+    .saturating_add(year.div_euclid(400))
+}
 
-// only used for testing, but duplicated in naive::datetime
+/// Distance from January 1 in year zero to December 31 of the last supported year.
+const MAX_DAYS_FROM_YEAR_0: i32 = gregorian_days_through(MAX_YEAR).saturating_add(365);
+
+/// Distance to January 1 of the first supported year. Gregorian leap divisibility is symmetric
+/// around zero.
+const MIN_DAYS_FROM_YEAR_0: i32 = gregorian_days_through(MIN_YEAR.saturating_neg()).saturating_neg();
+
+/// The full calendar span in seconds fits in 44 bits, including a final leap second.
 const MAX_BITS: usize = 44;

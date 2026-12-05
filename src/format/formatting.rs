@@ -3,1024 +3,1054 @@
 
 //! Date and time formatting routines.
 
-#[cfg(all(feature = "alloc", not(feature = "std"), not(test)))]
-use alloc::string::String;
-#[cfg(all(feature = "alloc", not(feature = "std"), not(test)))]
-use alloc::string::ToString;
-#[cfg(feature = "alloc")]
-use core::borrow::Borrow;
-#[cfg(feature = "alloc")]
-use core::fmt::Display;
+use core::fmt;
 use core::fmt::Write;
-use core::fmt::{
-  self,
-};
 
 #[cfg(feature = "alloc")]
-use locales::*;
+pub use delayed::DelayedFormat;
 
-#[cfg(any(feature = "alloc", feature = "serde"))]
-use super::Colons;
+/// Item-by-item rendering and the adapter for formatting an entire calendar string.
 #[cfg(feature = "alloc")]
-use super::Fixed;
-#[cfg(feature = "alloc")]
-use super::InternalFixed;
-#[cfg(feature = "alloc")]
-use super::InternalInternal;
-#[cfg(feature = "alloc")]
-use super::Item;
-#[cfg(feature = "alloc")]
-use super::Numeric;
-#[cfg(any(feature = "alloc", feature = "serde"))]
-use super::OffsetFormat;
-#[cfg(any(feature = "alloc", feature = "serde"))]
-use super::OffsetPrecision;
-#[cfg(any(feature = "alloc", feature = "serde"))]
-use super::Pad;
-#[cfg(feature = "alloc")]
-use super::locales;
-#[cfg(any(feature = "alloc", feature = "serde"))]
-use crate::Datelike;
-#[cfg(any(feature = "alloc", feature = "serde"))]
-use crate::FixedOffset;
-#[cfg(feature = "alloc")]
-use crate::NaiveDate;
-#[cfg(any(feature = "alloc", feature = "serde"))]
-use crate::NaiveDateTime;
-#[cfg(feature = "alloc")]
-use crate::NaiveTime;
-#[cfg(any(feature = "alloc", feature = "serde"))]
-use crate::Timelike;
-#[cfg(feature = "alloc")]
-use crate::Weekday;
-#[cfg(feature = "alloc")]
-use crate::offset::Offset;
+mod delayed {
+  #[cfg(not(any(feature = "std", test)))]
+  use alloc::string::String;
+  #[cfg(not(any(feature = "std", test)))]
+  use alloc::string::ToString as _;
+  use core::borrow::Borrow;
+  use core::fmt;
+  use core::fmt::Display;
+  use core::fmt::Write;
 
-/// A *temporary* object which can be used as an argument to `format!` or others.
-/// This is normally constructed via `format` methods of each date and time type.
-#[cfg(feature = "alloc")]
-#[derive(Debug)]
-pub struct DelayedFormat<I> {
-  /// The date view, if any.
-  date:   Option<NaiveDate>,
-  /// The time view, if any.
-  time:   Option<NaiveTime>,
-  /// The name and local-to-UTC difference for the offset (timezone), if any.
-  off:    Option<(String, FixedOffset)>,
-  /// An iterator returning formatting items.
-  items:  I,
-  /// Locale used for text.
-  /// ZST if the `unstable-locales` feature is not enabled.
-  locale: Locale,
-}
+  use super::SecondsFormat;
+  use super::calendar_name;
+  use crate::Datelike as _;
+  use crate::FixedOffset;
+  use crate::NaiveDate;
+  use crate::NaiveTime;
+  use crate::Timelike as _;
+  use crate::Weekday;
+  use crate::format::Colons;
+  use crate::format::Fixed;
+  use crate::format::InternalInternal;
+  use crate::format::Item;
+  use crate::format::Numeric;
+  use crate::format::OffsetFormat;
+  use crate::format::OffsetPrecision;
+  use crate::format::Pad;
+  use crate::format::locales::Locale;
+  use crate::format::locales::am_pm;
+  use crate::format::locales::decimal_point;
+  use crate::format::locales::default_locale;
+  use crate::format::locales::long_months;
+  use crate::format::locales::long_weekdays;
+  use crate::format::locales::short_months;
+  use crate::format::locales::short_weekdays;
+  use crate::format::write_rfc2822;
+  use crate::format::write_rfc3339;
+  use crate::offset::Offset;
 
-#[cfg(feature = "alloc")]
-impl<'a, I: Iterator<Item = B> + Clone, B: Borrow<Item<'a>>> DelayedFormat<I> {
-  /// Makes a new `DelayedFormat` value out of local date and time.
-  #[must_use]
-  pub fn new(date: Option<NaiveDate>, time: Option<NaiveTime>, items: I) -> DelayedFormat<I> {
-    DelayedFormat {
-      date,
-      time,
-      off: None,
-      items,
-      locale: default_locale(),
-    }
-  }
-
-  /// Makes a new `DelayedFormat` value out of local date and time and UTC offset.
-  #[must_use]
-  pub fn new_with_offset<Off>(date: Option<NaiveDate>, time: Option<NaiveTime>, offset: &Off, items: I) -> DelayedFormat<I>
-  where
-    Off: Offset + Display,
-  {
-    let name_and_diff = (offset.to_string(), offset.fix());
-    DelayedFormat {
-      date,
-      time,
-      off: Some(name_and_diff),
-      items,
-      locale: default_locale(),
-    }
-  }
-
-  /// Makes a new `DelayedFormat` value out of local date and time and locale.
-  #[cfg(feature = "unstable-locales")]
-  #[must_use]
-  pub fn new_with_locale(date: Option<NaiveDate>, time: Option<NaiveTime>, items: I, locale: Locale) -> DelayedFormat<I> {
-    DelayedFormat {
-      date,
-      time,
-      off: None,
-      items,
-      locale,
-    }
-  }
-
-  /// Makes a new `DelayedFormat` value out of local date and time, UTC offset and locale.
-  #[cfg(feature = "unstable-locales")]
-  #[must_use]
-  pub fn new_with_offset_and_locale<Off>(
-    date: Option<NaiveDate>,
-    time: Option<NaiveTime>,
-    offset: &Off,
-    items: I,
-    locale: Locale,
-  ) -> DelayedFormat<I>
-  where
-    Off: Offset + Display,
-  {
-    let name_and_diff = (offset.to_string(), offset.fix());
-    DelayedFormat {
-      date,
-      time,
-      off: Some(name_and_diff),
-      items,
-      locale,
-    }
-  }
-
-  /// Formats `DelayedFormat` into a `core::fmt::Write` instance.
-  /// # Errors
-  /// This function returns a `core::fmt::Error` if formatting into the `core::fmt::Write` instance
-  /// fails.
+  /// A date or time together with the directives that will render it.
   ///
-  /// # Example
-  /// ### Writing to a String
+  /// The formatting methods on [`NaiveDate`], [`NaiveTime`], and [`crate::NaiveDateTime`]
+  /// produce this value without rendering the directives. Use [`Self::write_to`] to write
+  /// directly into an existing buffer and handle invalid directives, missing fields, and
+  /// writer failures. Its [`Display`] implementation renders into an intermediate string
+  /// so that the formatting machinery can apply width, fill, and alignment to the complete
+  /// output. Each render clones the directive iterator so the same value can be rendered again.
+  ///
+  /// # Examples
+  ///
+  /// Create the directives with [`StrftimeItems`](crate::format::StrftimeItems) when you want to pass
+  /// formatting items. The corresponding `format_with_pattern` methods accept the pattern
+  /// string directly. Each type supplies the fields it actually holds: a date supplies
+  /// calendar fields, a time supplies clock fields, and a date-time supplies both.
+  ///
   /// ```
-  /// let dt = chrono::DateTime::from_timestamp(1643723400, 123456789).unwrap();
-  /// let df = dt.format("%Y-%m-%d %H:%M:%S%.9f");
-  /// let mut buffer = String::new();
-  /// let _ = df.write_to(&mut buffer);
+  /// # fn main() -> impl std::process::Termination {
+  /// use core::fmt::Write as _;
+  /// use core::fmt::{
+  ///   self,
+  /// };
+  ///
+  /// use chrono::NaiveDate;
+  /// use chrono::NaiveTime;
+  /// use chrono::format::DelayedFormat;
+  /// use chrono::format::StrftimeItems;
+  ///
+  /// let day = NaiveDate::from_ymd_opt(2015, 9, 5);
+  /// let clock = NaiveTime::from_hms_nano_opt(23, 56, 4, 12_345_678);
+  /// let datetime = day.and_then(|date| date.and_hms_opt(23, 56, 4));
+  ///
+  /// let render = |items: DelayedFormat<StrftimeItems<'_>>,
+  ///               pattern: DelayedFormat<StrftimeItems<'_>>| {
+  ///   let mut via_display = String::new();
+  ///   let mut via_writer = String::new();
+  ///   let displayed = write!(&mut via_display, "{items}");
+  ///   let written = pattern.write_to(&mut via_writer);
+  ///   [(displayed, via_display), (written, via_writer)]
+  /// };
+  ///
+  /// let date_pattern = "%Y-%m-%d";
+  /// let time_pattern = "%H:%M:%S";
+  /// let datetime_pattern = "%Y-%m-%d %H:%M:%S";
+  /// let common = [
+  ///   day.map(|value| {
+  ///     render(
+  ///       value.format_with_items(StrftimeItems::new(date_pattern)),
+  ///       value.format_with_pattern(date_pattern),
+  ///     )
+  ///   }),
+  ///   clock.map(|value| {
+  ///     render(
+  ///       value.format_with_items(StrftimeItems::new(time_pattern)),
+  ///       value.format_with_pattern(time_pattern),
+  ///     )
+  ///   }),
+  ///   datetime.map(|value| {
+  ///     render(
+  ///       value.format_with_items(StrftimeItems::new(datetime_pattern)),
+  ///       value.format_with_pattern(datetime_pattern),
+  ///     )
+  ///   }),
+  /// ];
+  ///
+  /// let alternative = |format: DelayedFormat<StrftimeItems<'_>>| {
+  ///   let mut text = String::new();
+  ///   let written = format.write_to(&mut text);
+  ///   (written, text)
+  /// };
+  /// let additional = [
+  ///   day.map(|value| alternative(value.format_with_pattern("%A, %-d %B, %C%y"))),
+  ///   clock.map(|value| alternative(value.format_with_pattern("%H:%M:%S%.6f"))),
+  ///   clock.map(|value| alternative(value.format_with_pattern("%-I:%M %p"))),
+  ///   datetime.map(|value| alternative(value.format_with_pattern("around %l %p on %b %-d"))),
+  /// ];
+  /// let rendered = |text: &str| -> (fmt::Result, String) { (Ok(()), text.to_owned()) };
+  /// strict_test_support::ensure_eq(
+  ///   (common, additional),
+  ///   (
+  ///     ["2015-09-05", "23:56:04", "2015-09-05 23:56:04"].map(|text| Some([text; 2].map(rendered))),
+  ///     [
+  ///       "Saturday, 5 September, 2015", "23:56:04.012345", "11:56 PM", "around 11 PM on Sep 5",
+  ///     ]
+  ///     .map(|text| Some(rendered(text))),
+  ///   ),
+  ///   "directives render the date, clock time, and combined fields through either writer interface",
+  /// )
+  /// .map(drop)
+  /// # }
   /// ```
-  pub fn write_to(&self, w: &mut (impl Write + ?Sized)) -> fmt::Result {
-    for item in self.items.clone() {
-      match *item.borrow() {
-        Item::Literal(s) | Item::Space(s) => w.write_str(s),
-        #[cfg(feature = "alloc")]
-        Item::OwnedLiteral(ref s) | Item::OwnedSpace(ref s) => w.write_str(s),
-        Item::Numeric(ref spec, pad) => self.format_numeric(w, spec, pad),
-        Item::Fixed(ref spec) => self.format_fixed(w, spec),
-        Item::Error => Err(fmt::Error),
-      }?;
-    }
-    Ok(())
+  #[derive(Debug)]
+  pub struct DelayedFormat<I> {
+    /// The date view, if any.
+    date:   Option<NaiveDate>,
+    /// The time view, if any.
+    time:   Option<NaiveTime>,
+    /// The name and local-to-UTC difference for the offset (timezone), if any.
+    off:    Option<(String, FixedOffset)>,
+    /// An iterator returning formatting items.
+    items:  I,
+    /// Locale used for text.
+    /// ZST if the `unstable-locales` feature is not enabled.
+    locale: Locale,
   }
-
-  #[cfg(feature = "alloc")]
-  fn format_numeric(&self, w: &mut (impl Write + ?Sized), spec: &Numeric, pad: Pad) -> fmt::Result {
-    use self::Numeric::*;
-
-    fn write_one(w: &mut (impl Write + ?Sized), v: u8) -> fmt::Result {
-      w.write_char((b'0' + v) as char)
+  impl<'a, I: Iterator<Item = B> + Clone, B: Borrow<Item<'a>>> DelayedFormat<I> {
+    /// Makes a new `DelayedFormat` from calendar fields in the default locale.
+    #[must_use]
+    pub const fn new(calendar_day: Option<NaiveDate>, time: Option<NaiveTime>, items: I) -> Self {
+      Self::from_fields(calendar_day, time, items, default_locale())
     }
 
-    fn write_two(w: &mut (impl Write + ?Sized), v: u8, pad: Pad) -> fmt::Result {
-      let ones = b'0' + v % 10;
-      match (v / 10, pad) {
-        (0, Pad::None) => {}
-        (0, Pad::Space) => w.write_char(' ')?,
-        (tens, _) => w.write_char((b'0' + tens) as char)?,
+    /// Hold the calendar fields, locale and directives until the caller supplies a writer.
+    #[allow(
+      clippy::single_call_fn,
+      reason = "keeps default and feature-gated localized constructors on the same delayed-format initialization"
+    )]
+    const fn from_fields(calendar_day: Option<NaiveDate>, time: Option<NaiveTime>, items: I, locale: Locale) -> Self {
+      Self {
+        date: calendar_day,
+        time,
+        off: None,
+        items,
+        locale,
       }
-      w.write_char(ones as char)
     }
 
-    #[inline]
-    fn write_year(w: &mut (impl Write + ?Sized), year: i32, pad: Pad) -> fmt::Result {
-      if (1000..=9999).contains(&year) {
-        // fast path
-        write_hundreds(w, (year / 100) as u8)?;
-        write_hundreds(w, (year % 100) as u8)
+    /// Retain both the displayed offset name and the numeric displacement for timezone directives.
+    fn with_offset(mut self, offset: &(impl Offset + Display)) -> Self {
+      self.off = Some((offset.to_string(), offset.fix()));
+      self
+    }
+
+    /// Format local date and time with a UTC offset.
+    #[must_use]
+    #[allow(
+      clippy::single_call_fn,
+      reason = "exposes delayed formatting with a timezone offset for callers constructing their own directive iterators"
+    )]
+    pub fn new_with_offset<Off: Offset + Display>(
+      calendar_day: Option<NaiveDate>,
+      time: Option<NaiveTime>,
+      offset: &Off,
+      items: I,
+    ) -> Self {
+      Self::new(calendar_day, time, items).with_offset(offset)
+    }
+
+    /// Format local date and time using the supplied locale.
+    #[cfg(feature = "unstable-locales")]
+    #[must_use]
+    pub const fn new_with_locale(calendar_day: Option<NaiveDate>, time: Option<NaiveTime>, items: I, locale: Locale) -> Self {
+      Self::from_fields(calendar_day, time, items, locale)
+    }
+
+    /// Format local date and time with the supplied UTC offset and locale.
+    #[cfg(feature = "unstable-locales")]
+    #[must_use]
+    #[allow(
+      clippy::single_call_fn,
+      reason = "exposes delayed formatting with both a chosen locale and a timezone offset for independently supplied calendar fields"
+    )]
+    pub fn new_with_offset_and_locale<Off: Offset + Display>(
+      calendar_day: Option<NaiveDate>,
+      time: Option<NaiveTime>,
+      offset: &Off,
+      items: I,
+      locale: Locale,
+    ) -> Self {
+      Self::new_with_locale(calendar_day, time, items, locale).with_offset(offset)
+    }
+
+    /// Writes the directives to a `core::fmt::Write` buffer without constructing an
+    /// intermediate string for alignment or padding the complete result.
+    ///
+    /// # Errors
+    ///
+    /// Returns `core::fmt::Error` if a directive is invalid, a required field is absent,
+    /// a field cannot be represented by its directive, or the writer rejects the output.
+    /// The writer may already contain the output of preceding directives.
+    ///
+    /// # Example
+    /// ### Writing to a String
+    /// ```
+    /// # fn main() -> impl std::process::Termination {
+    /// let instant = chrono::DateTime::from_timestamp(1_643_723_400, 123_456_789);
+    /// let mut buffer = String::new();
+    /// let written = instant
+    ///   .map(|datetime| datetime.format_with_pattern("%Y-%m-%d %H:%M:%S%.9f").write_to(&mut buffer));
+    /// strict_test_support::ensure_eq(
+    ///   (written, buffer),
+    ///   (Some(Ok(())), String::from("2022-02-01 13:50:00.123456789")),
+    ///   "the writer receives the full fractional precision",
+    /// )
+    /// .map(drop)
+    /// # }
+    /// ```
+    pub fn write_to(&self, writer: &mut (impl Write + ?Sized)) -> fmt::Result {
+      for directive in self.items.clone() {
+        match *directive.borrow() {
+          Item::Literal(text) | Item::Space(text) => writer.write_str(text),
+          Item::OwnedLiteral(ref text) | Item::OwnedSpace(ref text) => writer.write_str(text),
+          Item::Numeric(ref spec, pad) => self.format_numeric(writer, spec, pad),
+          Item::Fixed(ref spec) => self.format_fixed(writer, spec),
+          Item::Error => Err(fmt::Error),
+        }?;
+      }
+      Ok(())
+    }
+    /// Write the locale's morning or afternoon designator in the requested case.
+    fn write_meridiem(&self, writer: &mut (impl Write + ?Sized), lowercase: bool) -> fmt::Result {
+      let time = self.time.ok_or(fmt::Error)?;
+      let label = calendar_name(am_pm(self.locale), u32::from(time.hour12().0))?;
+      if lowercase {
+        label
+          .chars()
+          .flat_map(char::to_lowercase)
+          .try_for_each(|letter| writer.write_char(letter))
       } else {
-        write_n(w, 4, year as i64, pad, !(0..10_000).contains(&year))
+        writer.write_str(label)
       }
     }
-
-    fn write_n(w: &mut (impl Write + ?Sized), n: usize, v: i64, pad: Pad, always_sign: bool) -> fmt::Result {
-      if always_sign {
-        match pad {
-          Pad::None => write!(w, "{v:+}"),
-          Pad::Zero => write!(w, "{:+01$}", v, n + 1),
-          Pad::Space => write!(w, "{:+1$}", v, n + 1),
-        }
-      } else {
-        match pad {
-          Pad::None => write!(w, "{v}"),
-          Pad::Zero => write!(w, "{v:0n$}"),
-          Pad::Space => write!(w, "{v:n$}"),
-        }
+    /// Resolve each format field in its native range, then write it with the requested minimum
+    /// width.
+    fn format_numeric(&self, writer: &mut (impl Write + ?Sized), field: &Numeric, pad: Pad) -> fmt::Result {
+      let (number, width) = self.numeric_value(field).ok_or(fmt::Error)?;
+      if matches!(field, Numeric::Year | Numeric::IsoYear) && !(0..10_000).contains(&number) {
+        let signed_width = width.saturating_add(1);
+        return match pad {
+          Pad::None => write!(writer, "{number:+}"),
+          Pad::Zero => write!(writer, "{number:+0signed_width$}"),
+          Pad::Space => write!(writer, "{number:+signed_width$}"),
+        };
+      }
+      match pad {
+        Pad::None => write!(writer, "{number}"),
+        Pad::Zero => write!(writer, "{number:0width$}"),
+        Pad::Space => write!(writer, "{number:width$}"),
       }
     }
-
-    match (spec, self.date, self.time) {
-      (Year, Some(d), _) => write_year(w, d.year(), pad),
-      (YearDiv100, Some(d), _) => write_two(w, d.year().div_euclid(100) as u8, pad),
-      (YearMod100, Some(d), _) => write_two(w, d.year().rem_euclid(100) as u8, pad),
-      (IsoYear, Some(d), _) => write_year(w, d.iso_week().year(), pad),
-      (IsoYearDiv100, Some(d), _) => write_two(w, d.iso_week().year().div_euclid(100) as u8, pad),
-      (IsoYearMod100, Some(d), _) => write_two(w, d.iso_week().year().rem_euclid(100) as u8, pad),
-      (Quarter, Some(d), _) => write_one(w, d.quarter() as u8),
-      (Month, Some(d), _) => write_two(w, d.month() as u8, pad),
-      (Day, Some(d), _) => write_two(w, d.day() as u8, pad),
-      (WeekFromSun, Some(d), _) => write_two(w, d.weeks_from(Weekday::Sun) as u8, pad),
-      (WeekFromMon, Some(d), _) => write_two(w, d.weeks_from(Weekday::Mon) as u8, pad),
-      (IsoWeek, Some(d), _) => write_two(w, d.iso_week().week() as u8, pad),
-      (NumDaysFromSun, Some(d), _) => write_one(w, d.weekday().num_days_from_sunday() as u8),
-      (WeekdayFromMon, Some(d), _) => write_one(w, d.weekday().number_from_monday() as u8),
-      (Ordinal, Some(d), _) => write_n(w, 3, d.ordinal() as i64, pad, false),
-      (Hour, _, Some(t)) => write_two(w, t.hour() as u8, pad),
-      (Hour12, _, Some(t)) => write_two(w, t.hour12().1 as u8, pad),
-      (Minute, _, Some(t)) => write_two(w, t.minute() as u8, pad),
-      (Second, _, Some(t)) => write_two(w, (t.second() + t.nanosecond() / 1_000_000_000) as u8, pad),
-      (Nanosecond, _, Some(t)) => write_n(w, 9, (t.nanosecond() % 1_000_000_000) as i64, pad, false),
-      (Timestamp, Some(d), Some(t)) => {
-        let offset = self.off.as_ref().map(|(_, o)| i64::from(o.local_minus_utc()));
-        let timestamp = d.and_time(t).and_utc().timestamp() - offset.unwrap_or(0);
-        write_n(w, 9, timestamp, pad, false)
+    /// Resolve the value and minimum width from exactly the fields required by the directive.
+    fn numeric_value(&self, field: &Numeric) -> Option<(i64, usize)> {
+      let calendar = |project: fn(NaiveDate) -> i64, width| self.date.map(|day| (project(day), width));
+      let clock = |project: fn(NaiveTime) -> i64, width| self.time.map(|time| (project(time), width));
+      match *field {
+        Numeric::Year => calendar(|day| i64::from(day.year()), 4),
+        Numeric::IsoYear => calendar(|day| i64::from(day.iso_week().year()), 4),
+        Numeric::YearDiv100 => calendar(|day| i64::from(day.year().div_euclid(100)), 2),
+        Numeric::YearMod100 => calendar(|day| i64::from(day.year().rem_euclid(100)), 2),
+        Numeric::IsoYearDiv100 => calendar(|day| i64::from(day.iso_week().year().div_euclid(100)), 2),
+        Numeric::IsoYearMod100 => calendar(|day| i64::from(day.iso_week().year().rem_euclid(100)), 2),
+        Numeric::Quarter => calendar(|day| i64::from(day.quarter()), 1),
+        Numeric::Month => calendar(|day| i64::from(day.month()), 2),
+        Numeric::Day => calendar(|day| i64::from(day.day()), 2),
+        Numeric::WeekFromSun => calendar(|day| i64::from(day.weeks_from(Weekday::Sun)), 2),
+        Numeric::WeekFromMon => calendar(|day| i64::from(day.weeks_from(Weekday::Mon)), 2),
+        Numeric::IsoWeek => calendar(|day| i64::from(day.iso_week().week()), 2),
+        Numeric::NumDaysFromSun => calendar(|day| i64::from(day.weekday().num_days_from_sunday()), 1),
+        Numeric::WeekdayFromMon => calendar(|day| i64::from(day.weekday().number_from_monday()), 1),
+        Numeric::Ordinal => calendar(|day| i64::from(day.ordinal()), 3),
+        Numeric::Hour => clock(|time| i64::from(time.hour()), 2),
+        Numeric::Hour12 => clock(|time| i64::from(time.hour12().1), 2),
+        Numeric::Minute => clock(|time| i64::from(time.minute()), 2),
+        Numeric::Second => clock(|time| i64::from(time.display_parts().2), 2),
+        Numeric::Nanosecond => clock(|time| i64::from(time.display_parts().3), 9),
+        Numeric::Timestamp => {
+          let displacement = self.off.as_ref().map_or(0, |offset| i64::from(offset.1.local_minus_utc()));
+          let timestamp = self
+            .date?
+            .and_time(self.time?)
+            .and_utc()
+            .timestamp()
+            .checked_sub(displacement)?;
+          Some((timestamp, 9))
+        }
+        Numeric::Internal(ref internal) => match internal.reserved {},
       }
-      (Internal(_), ..) => Ok(()), // for future expansion
-      _ => Err(fmt::Error),        // insufficient arguments for given format
+    }
+    /// Render names, offsets, fractional seconds, and complete timestamps using their required
+    /// components.
+    fn format_fixed<Writer: Write + ?Sized>(&self, writer: &mut Writer, field: &Fixed) -> fmt::Result {
+      let calendar_day = || self.date.ok_or(fmt::Error);
+      let time = || self.time.ok_or(fmt::Error);
+      let zone = || self.off.as_ref().ok_or(fmt::Error);
+      let timestamp = || Ok::<_, fmt::Error>((calendar_day()?.and_time(time()?), zone()?.1));
+      let name = |output: &mut Writer, names, position: fn(NaiveDate) -> u32| {
+        let index = position(calendar_day()?);
+        output.write_str(calendar_name(names, index)?)
+      };
+      let weekday_index = |day: NaiveDate| day.weekday().num_days_from_sunday();
+      let fraction = |output: &mut Writer, precision: SecondsFormat, separator: &str| {
+        precision.write_fraction(output, separator, time()?.display_parts().3)
+      };
+      let internal_fraction = |output: &mut Writer, kind: &InternalInternal| {
+        let precision = match *kind {
+          InternalInternal::Nanosecond3NoDot => SecondsFormat::Millis,
+          InternalInternal::Nanosecond6NoDot => SecondsFormat::Micros,
+          InternalInternal::Nanosecond9NoDot => SecondsFormat::Nanos,
+          InternalInternal::TimezoneOffsetPermissive => return Err(fmt::Error),
+        };
+        fraction(output, precision, "")
+      };
+      let offset = |output: &mut Writer, precision, colons| {
+        OffsetFormat {
+          precision,
+          colons,
+          allow_zulu: matches!(field, Fixed::TimezoneOffsetZ | Fixed::TimezoneOffsetColonZ),
+          padding: Pad::Zero,
+        }
+        .write_offset(output, zone()?.1)
+      };
+      match *field {
+        Fixed::ShortMonthName => name(writer, short_months(self.locale), |day| day.month0()),
+        Fixed::LongMonthName => name(writer, long_months(self.locale), |day| day.month0()),
+        Fixed::ShortWeekdayName => name(writer, short_weekdays(self.locale), weekday_index),
+        Fixed::LongWeekdayName => name(writer, long_weekdays(self.locale), weekday_index),
+        Fixed::LowerAmPm | Fixed::UpperAmPm => self.write_meridiem(writer, *field == Fixed::LowerAmPm),
+        Fixed::Nanosecond => fraction(writer, SecondsFormat::AutoSi, decimal_point(self.locale)),
+        Fixed::Nanosecond3 => fraction(writer, SecondsFormat::Millis, decimal_point(self.locale)),
+        Fixed::Nanosecond6 => fraction(writer, SecondsFormat::Micros, decimal_point(self.locale)),
+        Fixed::Nanosecond9 => fraction(writer, SecondsFormat::Nanos, decimal_point(self.locale)),
+        Fixed::Internal(ref internal) => internal_fraction(writer, &internal.kind),
+        Fixed::TimezoneName => writer.write_str(&zone()?.0),
+        Fixed::TimezoneOffset | Fixed::TimezoneOffsetZ => offset(writer, OffsetPrecision::Minutes, Colons::Maybe),
+        Fixed::TimezoneOffsetColon | Fixed::TimezoneOffsetColonZ => offset(writer, OffsetPrecision::Minutes, Colons::Colon),
+        Fixed::TimezoneOffsetDoubleColon => offset(writer, OffsetPrecision::Seconds, Colons::Colon),
+        Fixed::TimezoneOffsetTripleColon => offset(writer, OffsetPrecision::Hours, Colons::None),
+        Fixed::RFC2822 => timestamp().and_then(|(local, zone_offset)| write_rfc2822(writer, local, zone_offset)),
+        Fixed::RFC3339 => {
+          timestamp().and_then(|(local, zone_offset)| write_rfc3339(writer, local, zone_offset, SecondsFormat::AutoSi, false))
+        }
+      }
     }
   }
-
-  #[cfg(feature = "alloc")]
-  fn format_fixed(&self, w: &mut (impl Write + ?Sized), spec: &Fixed) -> fmt::Result {
-    use Fixed::*;
-    use InternalInternal::*;
-
-    match (spec, self.date, self.time, self.off.as_ref()) {
-      (ShortMonthName, Some(d), ..) => w.write_str(short_months(self.locale)[d.month0() as usize]),
-      (LongMonthName, Some(d), ..) => w.write_str(long_months(self.locale)[d.month0() as usize]),
-      (ShortWeekdayName, Some(d), ..) => w.write_str(short_weekdays(self.locale)[d.weekday().num_days_from_sunday() as usize]),
-      (LongWeekdayName, Some(d), ..) => w.write_str(long_weekdays(self.locale)[d.weekday().num_days_from_sunday() as usize]),
-      (LowerAmPm, _, Some(t), _) => {
-        let ampm = if t.hour12().0 {
-          am_pm(self.locale)[1]
-        } else {
-          am_pm(self.locale)[0]
-        };
-        for c in ampm.chars().flat_map(|c| c.to_lowercase()) {
-          w.write_char(c)?
-        }
-        Ok(())
-      }
-      (UpperAmPm, _, Some(t), _) => {
-        let ampm = if t.hour12().0 {
-          am_pm(self.locale)[1]
-        } else {
-          am_pm(self.locale)[0]
-        };
-        w.write_str(ampm)
-      }
-      (Nanosecond, _, Some(t), _) => {
-        let nano = t.nanosecond() % 1_000_000_000;
-        if nano == 0 {
-          Ok(())
-        } else {
-          w.write_str(decimal_point(self.locale))?;
-          if nano % 1_000_000 == 0 {
-            write!(w, "{:03}", nano / 1_000_000)
-          } else if nano % 1_000 == 0 {
-            write!(w, "{:06}", nano / 1_000)
-          } else {
-            write!(w, "{nano:09}")
-          }
-        }
-      }
-      (Nanosecond3, _, Some(t), _) => {
-        w.write_str(decimal_point(self.locale))?;
-        write!(w, "{:03}", t.nanosecond() / 1_000_000 % 1000)
-      }
-      (Nanosecond6, _, Some(t), _) => {
-        w.write_str(decimal_point(self.locale))?;
-        write!(w, "{:06}", t.nanosecond() / 1_000 % 1_000_000)
-      }
-      (Nanosecond9, _, Some(t), _) => {
-        w.write_str(decimal_point(self.locale))?;
-        write!(w, "{:09}", t.nanosecond() % 1_000_000_000)
-      }
-      (
-        Internal(InternalFixed {
-          val: Nanosecond3NoDot,
-        }),
-        _,
-        Some(t),
-        _,
-      ) => {
-        write!(w, "{:03}", t.nanosecond() / 1_000_000 % 1_000)
-      }
-      (
-        Internal(InternalFixed {
-          val: Nanosecond6NoDot,
-        }),
-        _,
-        Some(t),
-        _,
-      ) => {
-        write!(w, "{:06}", t.nanosecond() / 1_000 % 1_000_000)
-      }
-      (
-        Internal(InternalFixed {
-          val: Nanosecond9NoDot,
-        }),
-        _,
-        Some(t),
-        _,
-      ) => {
-        write!(w, "{:09}", t.nanosecond() % 1_000_000_000)
-      }
-      (TimezoneName, _, _, Some((tz_name, _))) => write!(w, "{tz_name}"),
-      (TimezoneOffset | TimezoneOffsetZ, _, _, Some((_, off))) => {
-        let offset_format = OffsetFormat {
-          precision:  OffsetPrecision::Minutes,
-          colons:     Colons::Maybe,
-          allow_zulu: *spec == TimezoneOffsetZ,
-          padding:    Pad::Zero,
-        };
-        offset_format.format(w, *off)
-      }
-      (TimezoneOffsetColon | TimezoneOffsetColonZ, _, _, Some((_, off))) => {
-        let offset_format = OffsetFormat {
-          precision:  OffsetPrecision::Minutes,
-          colons:     Colons::Colon,
-          allow_zulu: *spec == TimezoneOffsetColonZ,
-          padding:    Pad::Zero,
-        };
-        offset_format.format(w, *off)
-      }
-      (TimezoneOffsetDoubleColon, _, _, Some((_, off))) => {
-        let offset_format = OffsetFormat {
-          precision:  OffsetPrecision::Seconds,
-          colons:     Colons::Colon,
-          allow_zulu: false,
-          padding:    Pad::Zero,
-        };
-        offset_format.format(w, *off)
-      }
-      (TimezoneOffsetTripleColon, _, _, Some((_, off))) => {
-        let offset_format = OffsetFormat {
-          precision:  OffsetPrecision::Hours,
-          colons:     Colons::None,
-          allow_zulu: false,
-          padding:    Pad::Zero,
-        };
-        offset_format.format(w, *off)
-      }
-      (RFC2822, Some(d), Some(t), Some((_, off))) => write_rfc2822(w, crate::NaiveDateTime::new(d, t), *off),
-      (RFC3339, Some(d), Some(t), Some((_, off))) => write_rfc3339(w, crate::NaiveDateTime::new(d, t), *off, SecondsFormat::AutoSi, false),
-      _ => Err(fmt::Error), // insufficient arguments for given format
+  impl<'a, I: Iterator<Item = B> + Clone, B: Borrow<Item<'a>>> Display for DelayedFormat<I> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+      let mut result = String::new();
+      self.write_to(&mut result)?;
+      f.pad(&result)
     }
   }
 }
 
-#[cfg(feature = "alloc")]
-impl<'a, I: Iterator<Item = B> + Clone, B: Borrow<Item<'a>>> Display for DelayedFormat<I> {
-  fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-    let mut result = String::new();
-    self.write_to(&mut result)?;
-    f.pad(&result)
-  }
-}
-
-/// Tries to format given arguments with given formatting items.
-/// Internally used by `DelayedFormat`.
-#[cfg(feature = "alloc")]
-#[deprecated(
-  since = "0.4.32",
-  note = "Use DelayedFormat::fmt or DelayedFormat::write_to instead"
-)]
-pub fn format<'a, I, B>(
-  w: &mut fmt::Formatter,
-  date: Option<&NaiveDate>,
-  time: Option<&NaiveTime>,
-  off: Option<&(String, FixedOffset)>,
-  items: I,
-) -> fmt::Result
-where
-  I: Iterator<Item = B> + Clone,
-  B: Borrow<Item<'a>>,
-{
-  DelayedFormat {
-    date: date.copied(),
-    time: time.copied(),
-    off: off.cloned(),
-    items,
-    locale: default_locale(),
-  }
-  .fmt(w)
-}
-
-/// Formats single formatting item
-#[cfg(feature = "alloc")]
-#[deprecated(
-  since = "0.4.32",
-  note = "Use DelayedFormat::fmt or DelayedFormat::write_to instead"
-)]
-pub fn format_item(
-  w: &mut fmt::Formatter,
-  date: Option<&NaiveDate>,
-  time: Option<&NaiveTime>,
-  off: Option<&(String, FixedOffset)>,
-  item: &Item<'_>,
-) -> fmt::Result {
-  DelayedFormat {
-    date:   date.copied(),
-    time:   time.copied(),
-    off:    off.cloned(),
-    items:  [item].into_iter(),
-    locale: default_locale(),
-  }
-  .fmt(w)
-}
-
+/// Render a signed offset for both the streaming formatter and serde's RFC 3339 writer.
 #[cfg(any(feature = "alloc", feature = "serde"))]
-impl OffsetFormat {
-  /// Writes an offset from UTC with the format defined by `self`.
-  fn format(&self, w: &mut (impl Write + ?Sized), off: FixedOffset) -> fmt::Result {
-    let off = off.local_minus_utc();
-    if self.allow_zulu && off == 0 {
-      w.write_char('Z')?;
-      return Ok(());
-    }
-    let (sign, off) = if off < 0 { ('-', -off) } else { ('+', off) };
+mod offset {
+  use core::fmt;
+  use core::fmt::Write;
 
-    let hours;
-    let mut mins = 0;
-    let mut secs = 0;
-    let precision = match self.precision {
-      OffsetPrecision::Hours => {
-        // Minutes and seconds are simply truncated
-        hours = (off / 3600) as u8;
-        OffsetPrecision::Hours
-      }
-      OffsetPrecision::Minutes | OffsetPrecision::OptionalMinutes => {
-        // Round seconds to the nearest minute, but never roll over to 24:00. A
-        // `FixedOffset` may be as large as 23:59:59, and rounding that up would emit
-        // an invalid "+24:00" that no offset parser (including ours) accepts.
-        let minutes = ((off + 30) / 60).min(24 * 60 - 1);
-        mins = (minutes % 60) as u8;
-        hours = (minutes / 60) as u8;
-        if self.precision == OffsetPrecision::OptionalMinutes && mins == 0 {
-          OffsetPrecision::Hours
-        } else {
-          OffsetPrecision::Minutes
-        }
-      }
-      OffsetPrecision::Seconds | OffsetPrecision::OptionalSeconds | OffsetPrecision::OptionalMinutesAndSeconds => {
-        let minutes = off / 60;
-        secs = (off % 60) as u8;
-        mins = (minutes % 60) as u8;
-        hours = (minutes / 60) as u8;
-        if self.precision != OffsetPrecision::Seconds && secs == 0 {
-          if self.precision == OffsetPrecision::OptionalMinutesAndSeconds && mins == 0 {
-            OffsetPrecision::Hours
-          } else {
-            OffsetPrecision::Minutes
-          }
-        } else {
-          OffsetPrecision::Seconds
-        }
-      }
-    };
-    let colons = self.colons == Colons::Colon;
+  use crate::FixedOffset;
+  use crate::format::Colons;
+  use crate::format::OffsetFormat;
+  use crate::format::OffsetPrecision;
+  use crate::format::Pad;
 
-    if hours < 10 {
-      if self.padding == Pad::Space {
-        w.write_char(' ')?;
+  impl OffsetFormat {
+    /// Write a UTC displacement, retaining its sign even when rounding a negative offset to zero
+    /// minutes.
+    pub(in crate::format) fn write_offset(self, writer: &mut (impl Write + ?Sized), offset: FixedOffset) -> fmt::Result {
+      let displacement = offset.local_minus_utc();
+      if self.allow_zulu && displacement == 0 {
+        return writer.write_char('Z');
       }
-      w.write_char(sign)?;
-      if self.padding == Pad::Zero {
-        w.write_char('0')?;
+      let (sign, whole_hours, whole_minutes, whole_seconds) = offset.components();
+      let (hours, minutes, seconds) = match self.precision {
+        OffsetPrecision::Hours => (whole_hours, None, None),
+        OffsetPrecision::Minutes | OffsetPrecision::OptionalMinutes => {
+          // A FixedOffset can reach 23:59:59. Rounding it to 24:00 would produce a value that
+          // Chrono's offset parser rejects, so cap whole-minute output at 23:59.
+          let total = displacement.unsigned_abs().saturating_add(30).div_euclid(60).min(1_439);
+          let remainder = total.rem_euclid(60);
+          let display_minutes = self.precision == OffsetPrecision::Minutes || remainder != 0;
+          (total.div_euclid(60), display_minutes.then_some(remainder), None)
+        }
+        OffsetPrecision::Seconds => (whole_hours, Some(whole_minutes), Some(whole_seconds)),
+        OffsetPrecision::OptionalSeconds => (whole_hours, Some(whole_minutes), (whole_seconds != 0).then_some(whole_seconds)),
+        OffsetPrecision::OptionalMinutesAndSeconds => (
+          whole_hours,
+          (whole_minutes != 0 || whole_seconds != 0).then_some(whole_minutes),
+          (whole_seconds != 0).then_some(whole_seconds),
+        ),
+      };
+      match self.padding {
+        Pad::Zero => write!(writer, "{sign}{hours:02}")?,
+        Pad::Space if hours < 10 => write!(writer, " {sign}{hours}")?,
+        Pad::Space | Pad::None => write!(writer, "{sign}{hours}")?,
       }
-      w.write_char((b'0' + hours) as char)?;
-    } else {
-      w.write_char(sign)?;
-      write_hundreds(w, hours)?;
+      let separator = if self.colons == Colons::Colon { ":" } else { "" };
+      for component in [minutes, seconds].into_iter().flatten() {
+        write!(writer, "{separator}{component:02}")?;
+      }
+      Ok(())
     }
-    if let OffsetPrecision::Minutes | OffsetPrecision::Seconds = precision {
-      if colons {
-        w.write_char(':')?;
-      }
-      write_hundreds(w, mins)?;
-    }
-    if let OffsetPrecision::Seconds = precision {
-      if colons {
-        w.write_char(':')?;
-      }
-      write_hundreds(w, secs)?;
-    }
-    Ok(())
   }
 }
 
 /// Specific formatting options for seconds. This may be extended in the
 /// future, so exhaustive matching in external code is not recommended.
 ///
-/// See the `TimeZone::to_rfc3339_opts` function for usage.
+/// Use `DateTime::to_rfc3339_opts` to select this precision for RFC 3339 output.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
-#[cfg_attr(feature = "defmt", derive(defmt::Format))]
-#[allow(clippy::manual_non_exhaustive)]
+#[non_exhaustive]
 pub enum SecondsFormat {
   /// Format whole seconds only, with no decimal point nor subseconds.
   Secs,
 
-  /// Use fixed 3 subsecond digits. This corresponds to [Fixed::Nanosecond3].
+  /// Write exactly three subsecond digits, as with [`crate::format::Fixed::Nanosecond3`].
   Millis,
 
-  /// Use fixed 6 subsecond digits. This corresponds to [Fixed::Nanosecond6].
+  /// Write exactly six subsecond digits, as with [`crate::format::Fixed::Nanosecond6`].
   Micros,
 
-  /// Use fixed 9 subsecond digits. This corresponds to [Fixed::Nanosecond9].
+  /// Write exactly nine subsecond digits, as with [`crate::format::Fixed::Nanosecond9`].
   Nanos,
 
-  /// Automatically select one of `Secs`, `Millis`, `Micros`, or `Nanos` to display all available
-  /// non-zero sub-second digits.  This corresponds to [Fixed::Nanosecond].
+  /// Select the shortest of `Secs`, `Millis`, `Micros`, or `Nanos` that preserves the
+  /// fractional second, as with [`crate::format::Fixed::Nanosecond`].
   AutoSi,
-
-  // Do not match against this.
-  #[doc(hidden)]
-  __NonExhaustive,
 }
 
-/// Writes the date, time and offset to the string. same as `%Y-%m-%dT%H:%M:%S%.f%:z`
-#[inline]
-#[cfg(any(feature = "alloc", feature = "serde"))]
-pub(crate) fn write_rfc3339(
-  w: &mut (impl Write + ?Sized),
-  dt: NaiveDateTime,
-  off: FixedOffset,
-  secform: SecondsFormat,
-  use_z: bool,
-) -> fmt::Result {
-  let year = dt.date().year();
-  if (0..=9999).contains(&year) {
-    write_hundreds(w, (year / 100) as u8)?;
-    write_hundreds(w, (year % 100) as u8)?;
-  } else {
-    // ISO 8601 requires the explicit sign for out-of-range years
-    write!(w, "{year:+05}")?;
-  }
-  w.write_char('-')?;
-  write_hundreds(w, dt.date().month() as u8)?;
-  w.write_char('-')?;
-  write_hundreds(w, dt.date().day() as u8)?;
+#[cfg(feature = "defmt")]
+crate::defmt_enum! {
+  SecondsFormat;
+  Self::Secs => "Secs";
+  Self::Millis => "Millis";
+  Self::Micros => "Micros";
+  Self::Nanos => "Nanos";
+  Self::AutoSi => "AutoSi";
+}
 
-  w.write_char('T')?;
-
-  let (hour, min, mut sec) = dt.time().hms();
-  let mut nano = dt.nanosecond();
-  if nano >= 1_000_000_000 {
-    sec += 1;
-    nano -= 1_000_000_000;
-  }
-  write_hundreds(w, hour as u8)?;
-  w.write_char(':')?;
-  write_hundreds(w, min as u8)?;
-  w.write_char(':')?;
-  let sec = sec;
-  write_hundreds(w, sec as u8)?;
-
-  match secform {
-    SecondsFormat::Secs => {}
-    SecondsFormat::Millis => write!(w, ".{:03}", nano / 1_000_000)?,
-    SecondsFormat::Micros => write!(w, ".{:06}", nano / 1000)?,
-    SecondsFormat::Nanos => write!(w, ".{nano:09}")?,
-    SecondsFormat::AutoSi => {
-      if nano == 0 {
-      } else if nano % 1_000_000 == 0 {
-        write!(w, ".{:03}", nano / 1_000_000)?
-      } else if nano % 1_000 == 0 {
-        write!(w, ".{:06}", nano / 1_000)?
-      } else {
-        write!(w, ".{nano:09}")?
-      }
+impl SecondsFormat {
+  /// Write any fractional digits and their separator, omitting both for a whole-second precision.
+  pub(crate) fn write_fraction(self, writer: &mut (impl Write + ?Sized), separator: &str, nanos: u32) -> fmt::Result {
+    if let Some((fraction, width)) = self.fraction(nanos) {
+      write!(writer, "{separator}{fraction:0width$}")?;
     }
-    SecondsFormat::__NonExhaustive => unreachable!(),
-  };
-
-  OffsetFormat {
-    precision:  OffsetPrecision::Minutes,
-    colons:     Colons::Colon,
-    allow_zulu: use_z,
-    padding:    Pad::Zero,
+    Ok(())
   }
-  .format(w, off)
+
+  /// Significant fraction and its decimal width, including leading zeros when required.
+  pub(crate) const fn fraction(self, nanos: u32) -> Option<(u32, usize)> {
+    let (divisor, width) = match self {
+      Self::Secs => return None,
+      Self::Millis => (1_000_000, 3),
+      Self::Micros => (1_000, 6),
+      Self::Nanos => (1, 9),
+      Self::AutoSi => {
+        if nanos == 0 {
+          return None;
+        }
+        if nanos.is_multiple_of(1_000_000) {
+          (1_000_000, 3)
+        } else if nanos.is_multiple_of(1_000) {
+          (1_000, 6)
+        } else {
+          (1, 9)
+        }
+      }
+    };
+    Some((nanos.div_euclid(divisor), width))
+  }
 }
 
+/// Select a month or weekday name without indexing beyond the locale's table.
 #[cfg(feature = "alloc")]
-/// write datetimes like `Tue, 1 Jul 2003 10:52:37 +0200`, same as `%a, %d %b %Y %H:%M:%S %z`
-pub(crate) fn write_rfc2822(w: &mut (impl Write + ?Sized), dt: NaiveDateTime, off: FixedOffset) -> fmt::Result {
-  let year = dt.year();
-  // RFC2822 is only defined on years 0 through 9999
-  if !(0..=9999).contains(&year) {
-    return Err(fmt::Error);
-  }
-
-  let english = default_locale();
-
-  w.write_str(short_weekdays(english)[dt.weekday().num_days_from_sunday() as usize])?;
-  w.write_str(", ")?;
-  let day = dt.day();
-  if day < 10 {
-    w.write_char((b'0' + day as u8) as char)?;
-  } else {
-    write_hundreds(w, day as u8)?;
-  }
-  w.write_char(' ')?;
-  w.write_str(short_months(english)[dt.month0() as usize])?;
-  w.write_char(' ')?;
-  write_hundreds(w, (year / 100) as u8)?;
-  write_hundreds(w, (year % 100) as u8)?;
-  w.write_char(' ')?;
-
-  let (hour, min, sec) = dt.time().hms();
-  write_hundreds(w, hour as u8)?;
-  w.write_char(':')?;
-  write_hundreds(w, min as u8)?;
-  w.write_char(':')?;
-  let sec = sec + dt.nanosecond() / 1_000_000_000;
-  write_hundreds(w, sec as u8)?;
-  w.write_char(' ')?;
-  OffsetFormat {
-    precision:  OffsetPrecision::Minutes,
-    colons:     Colons::None,
-    allow_zulu: false,
-    padding:    Pad::Zero,
-  }
-  .format(w, off)
-}
-
-/// Equivalent to `{:02}` formatting for n < 100.
-pub(crate) fn write_hundreds(w: &mut (impl Write + ?Sized), n: u8) -> fmt::Result {
-  if n >= 100 {
-    return Err(fmt::Error);
-  }
-
-  let tens = b'0' + n / 10;
-  let ones = b'0' + n % 10;
-  w.write_char(tens as char)?;
-  w.write_char(ones as char)
+pub(super) fn calendar_name<'a>(names: &[&'a str], index: u32) -> Result<&'a str, fmt::Error> {
+  crate::calendar_entry(names, index).copied().ok_or(fmt::Error)
 }
 
 #[cfg(test)]
 #[cfg(feature = "alloc")]
 mod tests {
-  use super::Colons;
-  use super::OffsetFormat;
-  use super::OffsetPrecision;
-  use super::Pad;
+  use core::fmt;
+
   use crate::FixedOffset;
-  #[cfg(feature = "alloc")]
   use crate::NaiveDate;
-  #[cfg(feature = "alloc")]
   use crate::NaiveTime;
-  #[cfg(feature = "alloc")]
-  use crate::TimeZone;
-  #[cfg(feature = "alloc")]
-  use crate::Timelike;
-  #[cfg(feature = "alloc")]
+  use crate::TimeZone as _;
   use crate::Utc;
+  use crate::format::Colons;
+  use crate::format::OffsetFormat;
+  use crate::format::OffsetPrecision;
+  use crate::format::Pad;
+  use crate::format::StrftimeItems;
+  use crate::zoned_reading;
 
-  #[cfg(feature = "alloc")]
+  /// A writer that accepts complete fragments while they fit in its byte budget.
+  struct LimitedWriter {
+    /// Text accepted so far, including text written before an error.
+    text:  String,
+    /// Maximum number of UTF-8 bytes the writer can accept.
+    limit: usize,
+  }
+
+  impl fmt::Write for LimitedWriter {
+    fn write_str(&mut self, fragment: &str) -> fmt::Result {
+      if self.text.len().saturating_add(fragment.len()) > self.limit {
+        return Err(fmt::Error);
+      }
+      self.text.push_str(fragment);
+      Ok(())
+    }
+  }
+
+  /// The native result of writing one date, paired with all bytes the writer accepted.
+  type DateOutput = (Option<fmt::Result>, String);
+
   #[test]
-  fn test_delayed_write_to() {
-    let dt = crate::DateTime::from_timestamp(1643723400, 123456789).unwrap();
-    let df = dt.format("%Y-%m-%d %H:%M:%S%.9f");
+  fn streaming_format_preserves_the_prefix_on_failure() -> crate::ComparisonTest<[DateOutput; 3]> {
+    let date = NaiveDate::from_ymd_opt(2015, 9, 5);
+    let written = [("date: %Y", 10), ("date: %Y", 6), ("date: %Q", 10)].map(|(pattern, limit)| {
+      let mut destination = LimitedWriter {
+        text: String::new(),
+        limit,
+      };
+      let result = date.map(|day| day.format_with_pattern(pattern).write_to(&mut destination));
+      (result, destination.text)
+    });
+    let expected = [
+      (Some(Ok(())), String::from("date: 2015")),
+      (Some(Err(fmt::Error)), String::from("date: ")),
+      (Some(Err(fmt::Error)), String::from("date: ")),
+    ];
+    strict_test_support::ensure_eq(written, expected, "a rejected directive or write preserves the accepted prefix")
+      .map(drop)
+      .map_err(Box::new)
+  }
 
-    let mut dt_str = String::new();
+  /// Year, calendar date, formatter result, and documented signed-century representation.
+  type CenturyCase = (i32, Option<NaiveDate>, Option<(fmt::Result, String)>, &'static str);
 
-    df.write_to(&mut dt_str).unwrap();
-    assert_eq!(dt_str, "2022-02-01 13:50:00.123456789");
+  #[test]
+  fn centuries_preserve_the_sign_and_all_decimal_digits() -> crate::PredicateTest<[CenturyCase; 6]> {
+    let cases = [
+      (-101, "-2|-2|-2|99"),
+      (-1, "-1|-1|-1|99"),
+      (0, "00|0| 0|00"),
+      (1999, "19|19|19|99"),
+      (10_000, "100|100|100|00"),
+      (261_001, "2610|2610|2610|01"),
+    ]
+    .map(|(year, expected)| {
+      let calendar_day = NaiveDate::from_ymd_opt(year, 6, 1);
+      let rendered = calendar_day.map(|day| {
+        let mut text = String::new();
+        let result = day.format_with_pattern("%C|%-C|%_C|%y").write_to(&mut text);
+        (result, text)
+      });
+      (year, calendar_day, rendered, expected)
+    });
+    strict_test_support::ensure_that(cases, "centuries use signed floor division with minimum field widths", |rows| {
+      rows.iter().all(|&(_, _, ref output, expected)| {
+        output
+          .as_ref()
+          .is_some_and(|rendered| rendered.0.is_ok() && rendered.1 == expected)
+      })
+    })
+    .map(drop)
+    .map_err(Box::new)
+  }
+
+  /// Writer output and its native formatting result.
+  type Written = (String, fmt::Result);
+  /// Calendar input, format string, expected spelling, and the two independent writing paths.
+  type Rendered<Reading> = (Option<Reading>, &'static str, &'static str, Option<[Written; 2]>);
+  /// A formatter mismatch retains the original calendar reading and both writers' output.
+  type RenderFailure<Reading> = Box<strict_test_support::PredicateFailure<Rendered<Reading>>>;
+
+  /// Exercise both streaming output and the public Display adapter on every format string.
+  fn check_rendering<Reading: Copy>(
+    samples: impl IntoIterator<Item = (Option<Reading>, &'static str, &'static str)>,
+    formatter: impl Fn(Reading, &'static str) -> super::DelayedFormat<StrftimeItems<'static>>,
+  ) -> Result<Vec<Rendered<Reading>>, RenderFailure<Reading>> {
+    use core::fmt::Write as _;
+    samples
+      .into_iter()
+      .map(|(source, pattern, expected)| {
+        let outputs = source.map(|reading| {
+          let display = formatter(reading, pattern);
+          let mut streamed = String::new();
+          let mut displayed = String::new();
+          let stream_result = display.write_to(&mut streamed);
+          let display_result = write!(displayed, "{display}");
+          [(streamed, stream_result), (displayed, display_result)]
+        });
+        strict_test_support::ensure_that(
+          (source, pattern, expected, outputs),
+          "streamed and Display output use the expected calendar spelling",
+          |&(_, _, expected_text, ref results)| {
+            results
+              .as_ref()
+              .is_some_and(|forms| forms.iter().all(|form| form.1.is_ok() && form.0 == expected_text))
+          },
+        )
+        .map_err(Box::new)
+      })
+      .collect()
+  }
+
+  #[test]
+  fn test_delayed_write_to() -> Result<(), RenderFailure<crate::DateTime<Utc>>> {
+    check_rendering(
+      [(
+        crate::DateTime::from_timestamp(1_643_723_400, 123_456_789),
+        "%Y-%m-%d %H:%M:%S%.9f",
+        "2022-02-01 13:50:00.123456789",
+      )],
+      |clock, pattern| clock.format_with_pattern(pattern),
+    )
+    .map(drop)
   }
 
   #[cfg(all(feature = "std", feature = "unstable-locales", feature = "alloc"))]
   #[test]
-  fn test_with_locale_delayed_write_to() {
-    use crate::DateTime;
-    use crate::format::locales::Locale;
-
-    let dt = DateTime::from_timestamp(1643723400, 123456789).unwrap();
-    let df = dt.format_localized("%A, %B %d, %Y", Locale::ja_JP);
-
-    let mut dt_str = String::new();
-
-    df.write_to(&mut dt_str).unwrap();
-
-    assert_eq!(dt_str, "火曜日, 2月 01, 2022");
+  fn test_with_locale_delayed_write_to() -> Result<(), RenderFailure<crate::DateTime<Utc>>> {
+    use crate::format::Locale;
+    check_rendering(
+      [(
+        crate::DateTime::from_timestamp(1_643_723_400, 123_456_789),
+        "%A, %B %d, %Y",
+        "\u{706b}\u{66dc}\u{65e5}, 2\u{6708} 01, 2022",
+      )],
+      |clock, pattern| clock.format_localized(pattern, Locale::ja_JP),
+    )
+    .map(drop)
   }
 
   #[test]
   #[cfg(feature = "alloc")]
-  fn test_date_format() {
-    let d = NaiveDate::from_ymd_opt(2012, 3, 4).unwrap();
-    assert_eq!(d.format("%Y,%C,%y,%G,%g").to_string(), "2012,20,12,2012,12");
-    assert_eq!(d.format("%m,%b,%h,%B").to_string(), "03,Mar,Mar,March");
-    assert_eq!(d.format("%q").to_string(), "1");
-    assert_eq!(d.format("%d,%e").to_string(), "04, 4");
-    assert_eq!(d.format("%U,%W,%V").to_string(), "10,09,09");
-    assert_eq!(d.format("%a,%A,%w,%u").to_string(), "Sun,Sunday,0,7");
-    assert_eq!(d.format("%j").to_string(), "064"); // since 2012 is a leap year
-    assert_eq!(d.format("%D,%x").to_string(), "03/04/12,03/04/12");
-    assert_eq!(d.format("%F").to_string(), "2012-03-04");
-    assert_eq!(d.format("%v").to_string(), " 4-Mar-2012");
-    assert_eq!(d.format("%t%n%%%n%t").to_string(), "\t\n%\n\t");
-
-    // non-four-digit years
-    assert_eq!(NaiveDate::from_ymd_opt(12345, 1, 1).unwrap().format("%Y").to_string(), "+12345");
-    assert_eq!(NaiveDate::from_ymd_opt(1234, 1, 1).unwrap().format("%Y").to_string(), "1234");
-    assert_eq!(NaiveDate::from_ymd_opt(123, 1, 1).unwrap().format("%Y").to_string(), "0123");
-    assert_eq!(NaiveDate::from_ymd_opt(12, 1, 1).unwrap().format("%Y").to_string(), "0012");
-    assert_eq!(NaiveDate::from_ymd_opt(1, 1, 1).unwrap().format("%Y").to_string(), "0001");
-    assert_eq!(NaiveDate::from_ymd_opt(0, 1, 1).unwrap().format("%Y").to_string(), "0000");
-    assert_eq!(NaiveDate::from_ymd_opt(-1, 1, 1).unwrap().format("%Y").to_string(), "-0001");
-    assert_eq!(NaiveDate::from_ymd_opt(-12, 1, 1).unwrap().format("%Y").to_string(), "-0012");
-    assert_eq!(NaiveDate::from_ymd_opt(-123, 1, 1).unwrap().format("%Y").to_string(), "-0123");
-    assert_eq!(NaiveDate::from_ymd_opt(-1234, 1, 1).unwrap().format("%Y").to_string(), "-1234");
-    assert_eq!(NaiveDate::from_ymd_opt(-12345, 1, 1).unwrap().format("%Y").to_string(), "-12345");
-
-    // corner cases
-    assert_eq!(
-      NaiveDate::from_ymd_opt(2007, 12, 31)
-        .unwrap()
-        .format("%G,%g,%U,%W,%V")
-        .to_string(),
-      "2008,08,52,53,01"
-    );
-    assert_eq!(
-      NaiveDate::from_ymd_opt(2010, 1, 3)
-        .unwrap()
-        .format("%G,%g,%U,%W,%V")
-        .to_string(),
-      "2009,09,01,00,53"
-    );
+  fn test_date_format() -> Result<(), RenderFailure<NaiveDate>> {
+    let march = NaiveDate::from_ymd_opt(2012, 3, 4);
+    let dates = [
+      (march, "%Y,%C,%y,%G,%g", "2012,20,12,2012,12"),
+      (march, "%m,%b,%h,%B", "03,Mar,Mar,March"),
+      (march, "%q", "1"),
+      (march, "%d,%e", "04, 4"),
+      (march, "%U,%W,%V", "10,09,09"),
+      (march, "%a,%A,%w,%u", "Sun,Sunday,0,7"),
+      (march, "%j", "064"),
+      (march, "%D,%x", "03/04/12,03/04/12"),
+      (march, "%F", "2012-03-04"),
+      (march, "%v", " 4-Mar-2012"),
+      (march, "%t%n%%%n%t", "\t\n%\n\t"),
+      (NaiveDate::from_ymd_opt(2007, 12, 31), "%G,%g,%U,%W,%V", "2008,08,52,53,01"),
+      (NaiveDate::from_ymd_opt(2010, 1, 3), "%G,%g,%U,%W,%V", "2009,09,01,00,53"),
+    ];
+    let years = [
+      (12345, "+12345"),
+      (1234, "1234"),
+      (123, "0123"),
+      (12, "0012"),
+      (1, "0001"),
+      (0, "0000"),
+      (-1, "-0001"),
+      (-12, "-0012"),
+      (-123, "-0123"),
+      (-1234, "-1234"),
+      (-12345, "-12345"),
+    ]
+    .map(|(year, expected)| (NaiveDate::from_ymd_opt(year, 1, 1), "%Y", expected));
+    check_rendering(dates.into_iter().chain(years), NaiveDate::format_with_pattern).map(drop)
   }
 
   #[test]
   #[cfg(feature = "alloc")]
-  fn test_time_format() {
-    let t = NaiveTime::from_hms_nano_opt(3, 5, 7, 98765432).unwrap();
-    assert_eq!(t.format("%H,%k,%I,%l,%P,%p").to_string(), "03, 3,03, 3,am,AM");
-    assert_eq!(t.format("%M").to_string(), "05");
-    assert_eq!(t.format("%S,%f,%.f").to_string(), "07,098765432,.098765432");
-    assert_eq!(t.format("%.3f,%.6f,%.9f").to_string(), ".098,.098765,.098765432");
-    assert_eq!(t.format("%R").to_string(), "03:05");
-    assert_eq!(t.format("%T,%X").to_string(), "03:05:07,03:05:07");
-    assert_eq!(t.format("%r").to_string(), "03:05:07 AM");
-    assert_eq!(t.format("%t%n%%%n%t").to_string(), "\t\n%\n\t");
-
-    let t = NaiveTime::from_hms_micro_opt(3, 5, 7, 432100).unwrap();
-    assert_eq!(t.format("%S,%f,%.f").to_string(), "07,432100000,.432100");
-    assert_eq!(t.format("%.3f,%.6f,%.9f").to_string(), ".432,.432100,.432100000");
-
-    let t = NaiveTime::from_hms_milli_opt(3, 5, 7, 210).unwrap();
-    assert_eq!(t.format("%S,%f,%.f").to_string(), "07,210000000,.210");
-    assert_eq!(t.format("%.3f,%.6f,%.9f").to_string(), ".210,.210000,.210000000");
-
-    let t = NaiveTime::from_hms_opt(3, 5, 7).unwrap();
-    assert_eq!(t.format("%S,%f,%.f").to_string(), "07,000000000,");
-    assert_eq!(t.format("%.3f,%.6f,%.9f").to_string(), ".000,.000000,.000000000");
-
-    // corner cases
-    assert_eq!(NaiveTime::from_hms_opt(13, 57, 9).unwrap().format("%r").to_string(), "01:57:09 PM");
-    assert_eq!(
-      NaiveTime::from_hms_milli_opt(23, 59, 59, 1_000)
-        .unwrap()
-        .format("%X")
-        .to_string(),
-      "23:59:60"
-    );
+  fn test_time_format() -> Result<(), RenderFailure<NaiveTime>> {
+    let nanos = NaiveTime::from_hms_nano_opt(3, 5, 7, 98_765_432);
+    let micros = NaiveTime::from_hms_micro_opt(3, 5, 7, 432_100);
+    let millis = NaiveTime::from_hms_milli_opt(3, 5, 7, 210);
+    let whole = NaiveTime::from_hms_opt(3, 5, 7);
+    let samples = [
+      (nanos, "%H,%k,%I,%l,%P,%p", "03, 3,03, 3,am,AM"),
+      (nanos, "%M", "05"),
+      (nanos, "%S,%f,%.f", "07,098765432,.098765432"),
+      (nanos, "%.3f,%.6f,%.9f", ".098,.098765,.098765432"),
+      (nanos, "%R", "03:05"),
+      (nanos, "%T,%X", "03:05:07,03:05:07"),
+      (nanos, "%r", "03:05:07 AM"),
+      (nanos, "%t%n%%%n%t", "\t\n%\n\t"),
+      (micros, "%S,%f,%.f", "07,432100000,.432100"),
+      (micros, "%.3f,%.6f,%.9f", ".432,.432100,.432100000"),
+      (millis, "%S,%f,%.f", "07,210000000,.210"),
+      (millis, "%.3f,%.6f,%.9f", ".210,.210000,.210000000"),
+      (whole, "%S,%f,%.f", "07,000000000,"),
+      (whole, "%.3f,%.6f,%.9f", ".000,.000000,.000000000"),
+      (NaiveTime::from_hms_opt(13, 57, 9), "%r", "01:57:09 PM"),
+      (NaiveTime::from_hms_milli_opt(23, 59, 59, 1000), "%X", "23:59:60"),
+    ];
+    check_rendering(samples, NaiveTime::format_with_pattern).map(drop)
   }
 
   #[test]
   #[cfg(feature = "alloc")]
-  fn test_datetime_format() {
-    let dt = NaiveDate::from_ymd_opt(2010, 9, 8)
-      .unwrap()
-      .and_hms_milli_opt(7, 6, 54, 321)
-      .unwrap();
-    assert_eq!(dt.format("%c").to_string(), "Wed Sep  8 07:06:54 2010");
-    assert_eq!(dt.format("%s").to_string(), "1283929614");
-    assert_eq!(dt.format("%t%n%%%n%t").to_string(), "\t\n%\n\t");
-
-    // a horror of leap second: coming near to you.
-    let dt = NaiveDate::from_ymd_opt(2012, 6, 30)
-      .unwrap()
-      .and_hms_milli_opt(23, 59, 59, 1_000)
-      .unwrap();
-    assert_eq!(dt.format("%c").to_string(), "Sat Jun 30 23:59:60 2012");
-    assert_eq!(dt.format("%s").to_string(), "1341100799"); // not 1341100800, it's intentional.
+  fn test_datetime_format() -> Result<(), RenderFailure<crate::NaiveDateTime>> {
+    let morning = NaiveDate::from_ymd_opt(2010, 9, 8).and_then(|day| day.and_hms_milli_opt(7, 6, 54, 321));
+    let leap = NaiveDate::from_ymd_opt(2012, 6, 30).and_then(|day| day.and_hms_milli_opt(23, 59, 59, 1000));
+    check_rendering(
+      [
+        (morning, "%c", "Wed Sep  8 07:06:54 2010"),
+        (morning, "%s", "1283929614"),
+        (morning, "%t%n%%%n%t", "\t\n%\n\t"),
+        (leap, "%c", "Sat Jun 30 23:59:60 2012"),
+        (leap, "%s", "1341100799"),
+      ],
+      crate::NaiveDateTime::format_with_pattern,
+    )
+    .map(drop)
   }
 
   #[test]
   #[cfg(feature = "alloc")]
-  fn test_datetime_format_alignment() {
-    let datetime = Utc
-      .with_ymd_and_hms(2007, 1, 2, 12, 34, 56)
-      .unwrap()
-      .with_nanosecond(123456789)
-      .unwrap();
-
-    // Item::Literal, odd number of padding bytes.
-    let percent = datetime.format("%%");
-    assert_eq!("   %", format!("{percent:>4}"));
-    assert_eq!("%   ", format!("{percent:<4}"));
-    assert_eq!(" %  ", format!("{percent:^4}"));
-
-    // Item::Numeric, custom non-ASCII padding character
-    let year = datetime.format("%Y");
-    assert_eq!("——2007", format!("{year:—>6}"));
-    assert_eq!("2007——", format!("{year:—<6}"));
-    assert_eq!("—2007—", format!("{year:—^6}"));
-
-    // Item::Fixed
-    let tz = datetime.format("%Z");
-    assert_eq!("  UTC", format!("{tz:>5}"));
-    assert_eq!("UTC  ", format!("{tz:<5}"));
-    assert_eq!(" UTC ", format!("{tz:^5}"));
-
-    // [Item::Numeric, Item::Space, Item::Literal, Item::Space, Item::Numeric]
-    let ymd = datetime.format("%Y %B %d");
-    assert_eq!("  2007 January 02", format!("{ymd:>17}"));
-    assert_eq!("2007 January 02  ", format!("{ymd:<17}"));
-    assert_eq!(" 2007 January 02 ", format!("{ymd:^17}"));
-
-    // Truncated
-    let time = datetime.format("%T%.6f");
-    assert_eq!("12:34:56.1234", format!("{time:.13}"));
+  fn test_datetime_format_alignment() -> crate::PredicateTest<Option<[String; 13]>> {
+    let output = zoned_reading(&Utc, (2007, 1, 2), (12, 34, 56, 123_456_789))
+      .single()
+      .map(|reading| {
+        let percent = reading.format_with_pattern("%%");
+        let year = reading.format_with_pattern("%Y");
+        let zone = reading.format_with_pattern("%Z");
+        let calendar = reading.format_with_pattern("%Y %B %d");
+        let clock = reading.format_with_pattern("%T%.6f");
+        [
+          format!("{percent:>4}"),
+          format!("{percent:<4}"),
+          format!("{percent:^4}"),
+          format!("{year:—>6}"),
+          format!("{year:—<6}"),
+          format!("{year:—^6}"),
+          format!("{zone:>5}"),
+          format!("{zone:<5}"),
+          format!("{zone:^5}"),
+          format!("{calendar:>17}"),
+          format!("{calendar:<17}"),
+          format!("{calendar:^17}"),
+          format!("{clock:.13}"),
+        ]
+      });
+    let expected = [
+      "   %", "%   ", " %  ", "\u{2014}\u{2014}2007", "2007\u{2014}\u{2014}", "\u{2014}2007\u{2014}", "  UTC", "UTC  ", " UTC ",
+      "  2007 January 02", "2007 January 02  ", " 2007 January 02 ", "12:34:56.1234",
+    ];
+    strict_test_support::ensure_that(
+      output,
+      "alignment, Unicode fill and precision apply to the complete formatted reading",
+      |rendered| {
+        rendered
+          .as_ref()
+          .is_some_and(|rows| rows.iter().zip(expected).all(|(actual, text)| actual == text))
+      },
+    )
+    .map(drop)
+    .map_err(Box::new)
   }
 
-  #[test]
-  fn test_offset_formatting() {
-    fn check_all(precision: OffsetPrecision, expected: [[&str; 7]; 12]) {
-      fn check(precision: OffsetPrecision, colons: Colons, padding: Pad, allow_zulu: bool, offsets: [FixedOffset; 7], expected: [&str; 7]) {
-        let offset_format = OffsetFormat {
-          precision,
-          colons,
-          allow_zulu,
-          padding,
-        };
-        for (offset, expected) in offsets.iter().zip(expected.iter()) {
-          let mut output = String::new();
-          offset_format.format(&mut output, *offset).unwrap();
-          assert_eq!(&output, expected);
-        }
+  /// A formatted offset with its complete policy, output, and native writer outcome.
+  #[derive(Debug)]
+  struct OffsetTextCase {
+    /// Precision, delimiters, zero-offset spelling and padding.
+    format:   OffsetFormat,
+    /// Signed seconds supplied to the fixed-offset constructor.
+    seconds:  i32,
+    /// Reference spelling for this offset and formatting policy.
+    expected: &'static str,
+    /// Fixed offset, output retained by the writer and actual formatting outcome.
+    actual:   Option<(FixedOffset, String, fmt::Result)>,
+  }
+
+  impl OffsetTextCase {
+    /// Render the supplied displacement and retain the result alongside its reference spelling.
+    fn new(format: OffsetFormat, seconds: i32, expected: &'static str) -> Self {
+      let actual = FixedOffset::east_opt(seconds).map(|offset| {
+        let mut output = String::new();
+        let written = format.write_offset(&mut output, offset);
+        (offset, output, written)
+      });
+      Self {
+        format,
+        seconds,
+        expected,
+        actual,
       }
-      // +03:45, -03:30, +11:00, -11:00:22, +02:34:26, -12:34:30, +00:00
-      let offsets = [
-        FixedOffset::east_opt(13_500).unwrap(),
-        FixedOffset::east_opt(-12_600).unwrap(),
-        FixedOffset::east_opt(39_600).unwrap(),
-        FixedOffset::east_opt(-39_622).unwrap(),
-        FixedOffset::east_opt(9266).unwrap(),
-        FixedOffset::east_opt(-45270).unwrap(),
-        FixedOffset::east_opt(0).unwrap(),
-      ];
-      check(precision, Colons::Colon, Pad::Zero, false, offsets, expected[0]);
-      check(precision, Colons::Colon, Pad::Zero, true, offsets, expected[1]);
-      check(precision, Colons::Colon, Pad::Space, false, offsets, expected[2]);
-      check(precision, Colons::Colon, Pad::Space, true, offsets, expected[3]);
-      check(precision, Colons::Colon, Pad::None, false, offsets, expected[4]);
-      check(precision, Colons::Colon, Pad::None, true, offsets, expected[5]);
-      check(precision, Colons::None, Pad::Zero, false, offsets, expected[6]);
-      check(precision, Colons::None, Pad::Zero, true, offsets, expected[7]);
-      check(precision, Colons::None, Pad::Space, false, offsets, expected[8]);
-      check(precision, Colons::None, Pad::Space, true, offsets, expected[9]);
-      check(precision, Colons::None, Pad::None, false, offsets, expected[10]);
-      check(precision, Colons::None, Pad::None, true, offsets, expected[11]);
-      // `Colons::Maybe` should format the same as `Colons::None`
-      check(precision, Colons::Maybe, Pad::Zero, false, offsets, expected[6]);
-      check(precision, Colons::Maybe, Pad::Zero, true, offsets, expected[7]);
-      check(precision, Colons::Maybe, Pad::Space, false, offsets, expected[8]);
-      check(precision, Colons::Maybe, Pad::Space, true, offsets, expected[9]);
-      check(precision, Colons::Maybe, Pad::None, false, offsets, expected[10]);
-      check(precision, Colons::Maybe, Pad::None, true, offsets, expected[11]);
     }
-    check_all(OffsetPrecision::Hours, [
-      ["+03", "-03", "+11", "-11", "+02", "-12", "+00"],
-      ["+03", "-03", "+11", "-11", "+02", "-12", "Z"],
-      [" +3", " -3", "+11", "-11", " +2", "-12", " +0"],
-      [" +3", " -3", "+11", "-11", " +2", "-12", "Z"],
-      ["+3", "-3", "+11", "-11", "+2", "-12", "+0"],
-      ["+3", "-3", "+11", "-11", "+2", "-12", "Z"],
-      ["+03", "-03", "+11", "-11", "+02", "-12", "+00"],
-      ["+03", "-03", "+11", "-11", "+02", "-12", "Z"],
-      [" +3", " -3", "+11", "-11", " +2", "-12", " +0"],
-      [" +3", " -3", "+11", "-11", " +2", "-12", "Z"],
-      ["+3", "-3", "+11", "-11", "+2", "-12", "+0"],
-      ["+3", "-3", "+11", "-11", "+2", "-12", "Z"],
-    ]);
-    check_all(OffsetPrecision::Minutes, [
-      ["+03:45", "-03:30", "+11:00", "-11:00", "+02:34", "-12:35", "+00:00"],
-      ["+03:45", "-03:30", "+11:00", "-11:00", "+02:34", "-12:35", "Z"],
-      [" +3:45", " -3:30", "+11:00", "-11:00", " +2:34", "-12:35", " +0:00"],
-      [" +3:45", " -3:30", "+11:00", "-11:00", " +2:34", "-12:35", "Z"],
-      ["+3:45", "-3:30", "+11:00", "-11:00", "+2:34", "-12:35", "+0:00"],
-      ["+3:45", "-3:30", "+11:00", "-11:00", "+2:34", "-12:35", "Z"],
-      ["+0345", "-0330", "+1100", "-1100", "+0234", "-1235", "+0000"],
-      ["+0345", "-0330", "+1100", "-1100", "+0234", "-1235", "Z"],
-      [" +345", " -330", "+1100", "-1100", " +234", "-1235", " +000"],
-      [" +345", " -330", "+1100", "-1100", " +234", "-1235", "Z"],
-      ["+345", "-330", "+1100", "-1100", "+234", "-1235", "+000"],
-      ["+345", "-330", "+1100", "-1100", "+234", "-1235", "Z"],
-    ]);
-    #[rustfmt::skip]
-        check_all(
-            OffsetPrecision::Seconds,
-            [
-                ["+03:45:00", "-03:30:00", "+11:00:00", "-11:00:22", "+02:34:26", "-12:34:30", "+00:00:00"],
-                ["+03:45:00", "-03:30:00", "+11:00:00", "-11:00:22", "+02:34:26", "-12:34:30", "Z"],
-                [" +3:45:00", " -3:30:00", "+11:00:00", "-11:00:22", " +2:34:26", "-12:34:30", " +0:00:00"],
-                [" +3:45:00", " -3:30:00", "+11:00:00", "-11:00:22", " +2:34:26", "-12:34:30", "Z"],
-                ["+3:45:00", "-3:30:00", "+11:00:00", "-11:00:22", "+2:34:26", "-12:34:30", "+0:00:00"],
-                ["+3:45:00", "-3:30:00", "+11:00:00", "-11:00:22", "+2:34:26", "-12:34:30", "Z"],
-                ["+034500", "-033000", "+110000", "-110022", "+023426", "-123430", "+000000"],
-                ["+034500", "-033000", "+110000", "-110022", "+023426", "-123430", "Z"],
-                [" +34500", " -33000", "+110000", "-110022", " +23426", "-123430", " +00000"],
-                [" +34500", " -33000", "+110000", "-110022", " +23426", "-123430", "Z"],
-                ["+34500", "-33000", "+110000", "-110022", "+23426", "-123430", "+00000"],
-                ["+34500", "-33000", "+110000", "-110022", "+23426", "-123430", "Z"],
-            ],
-        );
-    check_all(OffsetPrecision::OptionalMinutes, [
-      ["+03:45", "-03:30", "+11", "-11", "+02:34", "-12:35", "+00"],
-      ["+03:45", "-03:30", "+11", "-11", "+02:34", "-12:35", "Z"],
-      [" +3:45", " -3:30", "+11", "-11", " +2:34", "-12:35", " +0"],
-      [" +3:45", " -3:30", "+11", "-11", " +2:34", "-12:35", "Z"],
-      ["+3:45", "-3:30", "+11", "-11", "+2:34", "-12:35", "+0"],
-      ["+3:45", "-3:30", "+11", "-11", "+2:34", "-12:35", "Z"],
-      ["+0345", "-0330", "+11", "-11", "+0234", "-1235", "+00"],
-      ["+0345", "-0330", "+11", "-11", "+0234", "-1235", "Z"],
-      [" +345", " -330", "+11", "-11", " +234", "-1235", " +0"],
-      [" +345", " -330", "+11", "-11", " +234", "-1235", "Z"],
-      ["+345", "-330", "+11", "-11", "+234", "-1235", "+0"],
-      ["+345", "-330", "+11", "-11", "+234", "-1235", "Z"],
-    ]);
-    check_all(OffsetPrecision::OptionalSeconds, [
-      ["+03:45", "-03:30", "+11:00", "-11:00:22", "+02:34:26", "-12:34:30", "+00:00"],
-      ["+03:45", "-03:30", "+11:00", "-11:00:22", "+02:34:26", "-12:34:30", "Z"],
-      [" +3:45", " -3:30", "+11:00", "-11:00:22", " +2:34:26", "-12:34:30", " +0:00"],
-      [" +3:45", " -3:30", "+11:00", "-11:00:22", " +2:34:26", "-12:34:30", "Z"],
-      ["+3:45", "-3:30", "+11:00", "-11:00:22", "+2:34:26", "-12:34:30", "+0:00"],
-      ["+3:45", "-3:30", "+11:00", "-11:00:22", "+2:34:26", "-12:34:30", "Z"],
-      ["+0345", "-0330", "+1100", "-110022", "+023426", "-123430", "+0000"],
-      ["+0345", "-0330", "+1100", "-110022", "+023426", "-123430", "Z"],
-      [" +345", " -330", "+1100", "-110022", " +23426", "-123430", " +000"],
-      [" +345", " -330", "+1100", "-110022", " +23426", "-123430", "Z"],
-      ["+345", "-330", "+1100", "-110022", "+23426", "-123430", "+000"],
-      ["+345", "-330", "+1100", "-110022", "+23426", "-123430", "Z"],
-    ]);
-    check_all(OffsetPrecision::OptionalMinutesAndSeconds, [
-      ["+03:45", "-03:30", "+11", "-11:00:22", "+02:34:26", "-12:34:30", "+00"],
-      ["+03:45", "-03:30", "+11", "-11:00:22", "+02:34:26", "-12:34:30", "Z"],
-      [" +3:45", " -3:30", "+11", "-11:00:22", " +2:34:26", "-12:34:30", " +0"],
-      [" +3:45", " -3:30", "+11", "-11:00:22", " +2:34:26", "-12:34:30", "Z"],
-      ["+3:45", "-3:30", "+11", "-11:00:22", "+2:34:26", "-12:34:30", "+0"],
-      ["+3:45", "-3:30", "+11", "-11:00:22", "+2:34:26", "-12:34:30", "Z"],
-      ["+0345", "-0330", "+11", "-110022", "+023426", "-123430", "+00"],
-      ["+0345", "-0330", "+11", "-110022", "+023426", "-123430", "Z"],
-      [" +345", " -330", "+11", "-110022", " +23426", "-123430", " +0"],
-      [" +345", " -330", "+11", "-110022", " +23426", "-123430", "Z"],
-      ["+345", "-330", "+11", "-110022", "+23426", "-123430", "+0"],
-      ["+345", "-330", "+11", "-110022", "+23426", "-123430", "Z"],
-    ]);
+
+    /// The original signed offset must render successfully under the selected Zulu policy.
+    fn matches(&self) -> bool {
+      matches!(self.actual, Some((offset, ref text, Ok(()))) if offset.local_minus_utc() == self.seconds
+        && text == self.expected && (self.format.allow_zulu || text != "Z"))
+    }
+  }
+
+  /// Six padding and Zulu policies for the same seven displacements.
+  type OffsetStyles = [[&'static str; 7]; 6];
+  /// Hours-only output has no component separator in either colon policy.
+  const HOURS_ONLY: OffsetStyles = [
+    ["+03", "-03", "+11", "-11", "+02", "-12", "+00"],
+    ["+03", "-03", "+11", "-11", "+02", "-12", "Z"],
+    [" +3", " -3", "+11", "-11", " +2", "-12", " +0"],
+    [" +3", " -3", "+11", "-11", " +2", "-12", "Z"],
+    ["+3", "-3", "+11", "-11", "+2", "-12", "+0"],
+    ["+3", "-3", "+11", "-11", "+2", "-12", "Z"],
+  ];
+
+  /// Expected spellings with and without colons in each precision.
+  const OFFSET_SPELLINGS: [(OffsetPrecision, [OffsetStyles; 2]); 6] = [
+    (OffsetPrecision::Hours, [HOURS_ONLY; 2]),
+    (OffsetPrecision::Minutes, [
+      [
+        ["+03:45", "-03:30", "+11:00", "-11:00", "+02:34", "-12:35", "+00:00"],
+        ["+03:45", "-03:30", "+11:00", "-11:00", "+02:34", "-12:35", "Z"],
+        [" +3:45", " -3:30", "+11:00", "-11:00", " +2:34", "-12:35", " +0:00"],
+        [" +3:45", " -3:30", "+11:00", "-11:00", " +2:34", "-12:35", "Z"],
+        ["+3:45", "-3:30", "+11:00", "-11:00", "+2:34", "-12:35", "+0:00"],
+        ["+3:45", "-3:30", "+11:00", "-11:00", "+2:34", "-12:35", "Z"],
+      ],
+      [
+        ["+0345", "-0330", "+1100", "-1100", "+0234", "-1235", "+0000"],
+        ["+0345", "-0330", "+1100", "-1100", "+0234", "-1235", "Z"],
+        [" +345", " -330", "+1100", "-1100", " +234", "-1235", " +000"],
+        [" +345", " -330", "+1100", "-1100", " +234", "-1235", "Z"],
+        ["+345", "-330", "+1100", "-1100", "+234", "-1235", "+000"],
+        ["+345", "-330", "+1100", "-1100", "+234", "-1235", "Z"],
+      ],
+    ]),
+    (OffsetPrecision::Seconds, [
+      [
+        [
+          "+03:45:00", "-03:30:00", "+11:00:00", "-11:00:22", "+02:34:26", "-12:34:30", "+00:00:00",
+        ],
+        [
+          "+03:45:00", "-03:30:00", "+11:00:00", "-11:00:22", "+02:34:26", "-12:34:30", "Z",
+        ],
+        [
+          " +3:45:00", " -3:30:00", "+11:00:00", "-11:00:22", " +2:34:26", "-12:34:30", " +0:00:00",
+        ],
+        [
+          " +3:45:00", " -3:30:00", "+11:00:00", "-11:00:22", " +2:34:26", "-12:34:30", "Z",
+        ],
+        [
+          "+3:45:00", "-3:30:00", "+11:00:00", "-11:00:22", "+2:34:26", "-12:34:30", "+0:00:00",
+        ],
+        ["+3:45:00", "-3:30:00", "+11:00:00", "-11:00:22", "+2:34:26", "-12:34:30", "Z"],
+      ],
+      [
+        ["+034500", "-033000", "+110000", "-110022", "+023426", "-123430", "+000000"],
+        ["+034500", "-033000", "+110000", "-110022", "+023426", "-123430", "Z"],
+        [" +34500", " -33000", "+110000", "-110022", " +23426", "-123430", " +00000"],
+        [" +34500", " -33000", "+110000", "-110022", " +23426", "-123430", "Z"],
+        ["+34500", "-33000", "+110000", "-110022", "+23426", "-123430", "+00000"],
+        ["+34500", "-33000", "+110000", "-110022", "+23426", "-123430", "Z"],
+      ],
+    ]),
+    (OffsetPrecision::OptionalMinutes, [
+      [
+        ["+03:45", "-03:30", "+11", "-11", "+02:34", "-12:35", "+00"],
+        ["+03:45", "-03:30", "+11", "-11", "+02:34", "-12:35", "Z"],
+        [" +3:45", " -3:30", "+11", "-11", " +2:34", "-12:35", " +0"],
+        [" +3:45", " -3:30", "+11", "-11", " +2:34", "-12:35", "Z"],
+        ["+3:45", "-3:30", "+11", "-11", "+2:34", "-12:35", "+0"],
+        ["+3:45", "-3:30", "+11", "-11", "+2:34", "-12:35", "Z"],
+      ],
+      [
+        ["+0345", "-0330", "+11", "-11", "+0234", "-1235", "+00"],
+        ["+0345", "-0330", "+11", "-11", "+0234", "-1235", "Z"],
+        [" +345", " -330", "+11", "-11", " +234", "-1235", " +0"],
+        [" +345", " -330", "+11", "-11", " +234", "-1235", "Z"],
+        ["+345", "-330", "+11", "-11", "+234", "-1235", "+0"],
+        ["+345", "-330", "+11", "-11", "+234", "-1235", "Z"],
+      ],
+    ]),
+    (OffsetPrecision::OptionalSeconds, [
+      [
+        ["+03:45", "-03:30", "+11:00", "-11:00:22", "+02:34:26", "-12:34:30", "+00:00"],
+        ["+03:45", "-03:30", "+11:00", "-11:00:22", "+02:34:26", "-12:34:30", "Z"],
+        [" +3:45", " -3:30", "+11:00", "-11:00:22", " +2:34:26", "-12:34:30", " +0:00"],
+        [" +3:45", " -3:30", "+11:00", "-11:00:22", " +2:34:26", "-12:34:30", "Z"],
+        ["+3:45", "-3:30", "+11:00", "-11:00:22", "+2:34:26", "-12:34:30", "+0:00"],
+        ["+3:45", "-3:30", "+11:00", "-11:00:22", "+2:34:26", "-12:34:30", "Z"],
+      ],
+      [
+        ["+0345", "-0330", "+1100", "-110022", "+023426", "-123430", "+0000"],
+        ["+0345", "-0330", "+1100", "-110022", "+023426", "-123430", "Z"],
+        [" +345", " -330", "+1100", "-110022", " +23426", "-123430", " +000"],
+        [" +345", " -330", "+1100", "-110022", " +23426", "-123430", "Z"],
+        ["+345", "-330", "+1100", "-110022", "+23426", "-123430", "+000"],
+        ["+345", "-330", "+1100", "-110022", "+23426", "-123430", "Z"],
+      ],
+    ]),
+    (OffsetPrecision::OptionalMinutesAndSeconds, [
+      [
+        ["+03:45", "-03:30", "+11", "-11:00:22", "+02:34:26", "-12:34:30", "+00"],
+        ["+03:45", "-03:30", "+11", "-11:00:22", "+02:34:26", "-12:34:30", "Z"],
+        [" +3:45", " -3:30", "+11", "-11:00:22", " +2:34:26", "-12:34:30", " +0"],
+        [" +3:45", " -3:30", "+11", "-11:00:22", " +2:34:26", "-12:34:30", "Z"],
+        ["+3:45", "-3:30", "+11", "-11:00:22", "+2:34:26", "-12:34:30", "+0"],
+        ["+3:45", "-3:30", "+11", "-11:00:22", "+2:34:26", "-12:34:30", "Z"],
+      ],
+      [
+        ["+0345", "-0330", "+11", "-110022", "+023426", "-123430", "+00"],
+        ["+0345", "-0330", "+11", "-110022", "+023426", "-123430", "Z"],
+        [" +345", " -330", "+11", "-110022", " +23426", "-123430", " +0"],
+        [" +345", " -330", "+11", "-110022", " +23426", "-123430", "Z"],
+        ["+345", "-330", "+11", "-110022", "+23426", "-123430", "+0"],
+        ["+345", "-330", "+11", "-110022", "+23426", "-123430", "Z"],
+      ],
+    ]),
+  ];
+
+  #[test]
+  fn test_offset_formatting() -> Result<(), strict_test_support::PredicateFailure<OffsetTextCase>> {
+    let displacements = [13_500, -12_600, 39_600, -39_622, 9266, -45_270, 0];
+    let styles = [
+      (Pad::Zero, false),
+      (Pad::Zero, true),
+      (Pad::Space, false),
+      (Pad::Space, true),
+      (Pad::None, false),
+      (Pad::None, true),
+    ];
+    let offset_format = |precision, colons, (padding, allow_zulu)| OffsetFormat {
+      precision,
+      colons,
+      allow_zulu,
+      padding,
+    };
+    for &(precision, [ref colon_rows, ref plain_rows]) in &OFFSET_SPELLINGS {
+      let formats = [
+        (Colons::Colon, colon_rows),
+        (Colons::None, plain_rows),
+        (Colons::Maybe, plain_rows),
+      ]
+      .into_iter()
+      .flat_map(|(colons, rows)| {
+        styles
+          .into_iter()
+          .zip(rows)
+          .map(move |(style, row)| (offset_format(precision, colons, style), row))
+      });
+      let observations = formats.flat_map(|(format, row)| {
+        displacements
+          .into_iter()
+          .zip(row)
+          .map(move |(seconds, &expected)| OffsetTextCase::new(format, seconds, expected))
+      });
+      for observed in observations {
+        strict_test_support::ensure_that(
+          observed,
+          "offset precision, delimiter, padding and Z spellings",
+          OffsetTextCase::matches,
+        )
+        .map(drop)?;
+      }
+    }
+    Ok(())
   }
 
   #[cfg(feature = "alloc")]
   #[test]
-  fn test_offset_minute_rounding_no_24h_rollover() {
-    // The largest representable `FixedOffset` is 23:59:59. Rounding it (or anything
-    // from 23:59:30 onwards) to whole minutes must not produce "+24:00", which is not
-    // a valid offset and does not round-trip through `parse_from_rfc3339`.
-    for (secs, colons, expected) in [
-      (86_399, Colons::Colon, "+23:59"), // +23:59:59
+  fn test_offset_minute_rounding_no_24h_rollover() -> crate::PredicateTest<([OffsetTextCase; 6], OffsetWire)> {
+    let cases = [
+      (86_399, Colons::Colon, "+23:59"),
       (86_399, Colons::None, "+2359"),
-      (86_370, Colons::Colon, "+23:59"), // +23:59:30, the bottom of the rounding window
+      (86_370, Colons::Colon, "+23:59"),
       (-86_399, Colons::Colon, "-23:59"),
       (-86_370, Colons::None, "-2359"),
-      // Regular rounding is unaffected: 23:59:29 still rounds down to 23:59.
       (86_369, Colons::Colon, "+23:59"),
-    ] {
-      let off = FixedOffset::east_opt(secs).unwrap();
-      let mut s = String::new();
-      OffsetFormat {
-        precision: OffsetPrecision::Minutes,
-        colons,
-        allow_zulu: false,
-        padding: Pad::Zero,
-      }
-      .format(&mut s, off)
-      .unwrap();
-      assert_eq!(s, expected, "offset {secs}s formatted incorrectly");
-    }
-
-    // The bug was reachable through the public `to_rfc3339`, and the result must parse
-    // back rather than fail with `OutOfRange`.
-    let dt = FixedOffset::east_opt(86_399)
-      .unwrap()
-      .with_ymd_and_hms(2020, 1, 1, 0, 0, 0)
-      .unwrap();
-    let rfc = dt.to_rfc3339();
-    assert_eq!(rfc, "2020-01-01T00:00:00+23:59");
-    assert!(crate::DateTime::parse_from_rfc3339(&rfc).is_ok());
+    ];
+    let rows = cases.map(|(seconds, colons, expected)| {
+      OffsetTextCase::new(
+        OffsetFormat {
+          precision: OffsetPrecision::Minutes,
+          colons,
+          allow_zulu: false,
+          padding: Pad::Zero,
+        },
+        seconds,
+        expected,
+      )
+    });
+    let wire = FixedOffset::east_opt(86_399)
+      .and_then(|zone| zone.with_ymd_and_hms(2020, 1, 1, 0, 0, 0).single())
+      .map(|reading| {
+        let text = reading.to_rfc3339();
+        let decoded = crate::DateTime::parse_from_rfc3339(&text);
+        (text, decoded)
+      });
+    strict_test_support::ensure_that(
+      (rows, wire),
+      "minute rounding stays inside RFC 3339's offset range on both sides of midnight",
+      |observed| {
+        observed.0.iter().all(OffsetTextCase::matches)
+          && observed.1.as_ref().is_some_and(|sample| {
+            sample.0 == "2020-01-01T00:00:00+23:59"
+              && sample
+                .1
+                .as_ref()
+                .is_ok_and(|instant| instant.offset().local_minus_utc() == 86_340)
+          })
+      },
+    )
+    .map(drop)
+    .map_err(Box::new)
   }
+
+  /// Public RFC output and the parser's complete reading at the offset limit.
+  type OffsetWire = Option<(String, crate::ParseResult<crate::DateTime<FixedOffset>>)>;
 }

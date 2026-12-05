@@ -8,288 +8,454 @@
 // option. This file may not be copied, modified, or distributed
 // except according to those terms.
 
-use std::cmp::Ordering;
-use std::mem::MaybeUninit;
-use std::ptr;
+//! Windows timezone transition rules and their interpretation in Chrono's calendar.
 
-use super::win_bindings::GetTimeZoneInformationForYear;
-use super::win_bindings::SYSTEMTIME;
-use super::win_bindings::TIME_ZONE_INFORMATION;
-use crate::Datelike;
+use core::cmp::Ordering;
+
+#[cfg(windows)]
+use strict_windows::time_zone::SystemTimeFields;
+#[cfg(windows)]
+use strict_windows::time_zone::time_zone_for_year;
+
+use super::Transition;
+use super::lookup_with_dst_transitions;
+use super::weekday_in_transition_month;
+#[cfg(windows)]
+use crate::Datelike as _;
 use crate::FixedOffset;
 use crate::MappedLocalTime;
 use crate::NaiveDate;
 use crate::NaiveDateTime;
-use crate::NaiveTime;
-use crate::Weekday;
-use crate::offset::local::Transition;
-use crate::offset::local::lookup_with_dst_transitions;
 
-// We don't use `SystemTimeToTzSpecificLocalTime` because it doesn't support the same range of dates
-// as Chrono. Also it really isn't that difficult to work out the correct offset from the provided
-// DST rules.
-//
-// This method uses `overflowing_sub_offset` because it is no problem if the transition time in UTC
-// falls a couple of hours inside the buffer space around the `NaiveDateTime` range (although it is
-// very theoretical to have a transition at midnight around `NaiveDate::(MIN|MAX)`.
-pub(super) fn offset_from_utc_datetime(utc: &NaiveDateTime) -> MappedLocalTime<FixedOffset> {
-  // Using a `TzInfo` based on the year of an UTC datetime is technically wrong, we should be
-  // using the rules for the year of the corresponding local time. But this matches what
-  // `SystemTimeToTzSpecificLocalTime` is documented to do.
-  let tz_info = match TzInfo::for_year(utc.year()) {
-    Some(tz_info) => tz_info,
-    None => return MappedLocalTime::None,
-  };
-  let offset = match (tz_info.std_transition, tz_info.dst_transition) {
-    (Some(std_transition), Some(dst_transition)) => {
-      let std_transition_utc = std_transition.overflowing_sub_offset(tz_info.dst_offset);
-      let dst_transition_utc = dst_transition.overflowing_sub_offset(tz_info.std_offset);
-      if dst_transition_utc < std_transition_utc {
-        match utc >= &dst_transition_utc && utc < &std_transition_utc {
-          true => tz_info.dst_offset,
-          false => tz_info.std_offset,
-        }
-      } else {
-        match utc >= &std_transition_utc && utc < &dst_transition_utc {
-          true => tz_info.std_offset,
-          false => tz_info.dst_offset,
-        }
-      }
-    }
-    (Some(std_transition), None) => {
-      let std_transition_utc = std_transition.overflowing_sub_offset(tz_info.dst_offset);
-      match utc < &std_transition_utc {
-        true => tz_info.dst_offset,
-        false => tz_info.std_offset,
-      }
-    }
-    (None, Some(dst_transition)) => {
-      let dst_transition_utc = dst_transition.overflowing_sub_offset(tz_info.std_offset);
-      match utc < &dst_transition_utc {
-        true => tz_info.std_offset,
-        false => tz_info.dst_offset,
-      }
-    }
-    (None, None) => tz_info.std_offset,
-  };
-  MappedLocalTime::Single(offset)
+/// Resolve the offset using the rules for the UTC year.
+///
+/// Near New Year, the UTC year can differ from the local year. Use the UTC year here to match
+/// the year selection of `SystemTimeToTzSpecificLocalTime`. Applying the rules in Chrono also
+/// lets this path handle dates beyond the conversion routine's calendar range.
+#[cfg(windows)]
+pub(super) fn offset_from_utc_datetime(utc: NaiveDateTime) -> MappedLocalTime<FixedOffset> {
+  TzInfo::for_year(utc.year()).map_or(MappedLocalTime::None, |zone| MappedLocalTime::Single(zone.utc_offset(utc)))
 }
 
-// We don't use `TzSpecificLocalTimeToSystemTime` because it doesn't let us choose how to handle
-// ambiguous cases (during a DST transition). Instead we get the timezone information for the
-// current year and compute it ourselves, like we do on Unix.
-pub(super) fn offset_from_local_datetime(local: &NaiveDateTime) -> MappedLocalTime<FixedOffset> {
-  let tz_info = match TzInfo::for_year(local.year()) {
-    Some(tz_info) => tz_info,
-    None => return MappedLocalTime::None,
-  };
-  // Create a sorted slice of transitions and use `lookup_with_dst_transitions`.
-  match (tz_info.std_transition, tz_info.dst_transition) {
-    (Some(std_transition), Some(dst_transition)) => {
-      let std_transition = Transition::new(std_transition, tz_info.dst_offset, tz_info.std_offset);
-      let dst_transition = Transition::new(dst_transition, tz_info.std_offset, tz_info.dst_offset);
-      let transitions = match std_transition.cmp(&dst_transition) {
-        Ordering::Less => [std_transition, dst_transition],
-        Ordering::Greater => [dst_transition, std_transition],
-        Ordering::Equal => {
-          // This doesn't make sense. Let's just return the standard offset.
-          return MappedLocalTime::Single(tz_info.std_offset);
-        }
-      };
-      lookup_with_dst_transitions(&transitions, *local)
-    }
-    (Some(std_transition), None) => {
-      let transitions = [Transition::new(std_transition, tz_info.dst_offset, tz_info.std_offset)];
-      lookup_with_dst_transitions(&transitions, *local)
-    }
-    (None, Some(dst_transition)) => {
-      let transitions = [Transition::new(dst_transition, tz_info.std_offset, tz_info.dst_offset)];
-      lookup_with_dst_transitions(&transitions, *local)
-    }
-    (None, None) => MappedLocalTime::Single(tz_info.std_offset),
-  }
+/// Resolve a wall time using the rules for its local year.
+///
+/// The Windows local-to-UTC conversion chooses one reading during a fold. Resolve the annual
+/// transitions in Chrono so callers can distinguish a gap from a fold and obtain both offsets
+/// in UTC order.
+#[cfg(windows)]
+pub(super) fn offset_from_local_datetime(local: NaiveDateTime) -> MappedLocalTime<FixedOffset> {
+  TzInfo::for_year(local.year()).map_or(MappedLocalTime::None, |zone| zone.local_offset(local))
 }
 
-// The basis for Windows timezone and DST support has been in place since Windows 2000. It does not
-// allow for complex rules like the IANA timezone database:
-// - A timezone has the same base offset the whole year.
-// - There seem to be either zero or two DST transitions (but we support having just one).
-// - As of Vista(?) only years from 2004 until a few years into the future are supported.
-// - All other years get the base settings, which seem to be that of the current year.
-//
-// These details don't matter much, we just work with the offsets and transition dates Windows
-// returns through `GetTimeZoneInformationForYear` for a particular year.
+/// Standard and daylight offsets and their local transition times for one requested year.
+///
+/// A Windows annual rule has one base bias with seasonal adjustments. Its transition fields
+/// describe at most one change into each season. A rule can have both changes, one change, or
+/// neither. Use the values returned for the requested year without inferring missing revisions
+/// from other years.
 struct TzInfo {
-  // Offset from UTC during standard time.
+  /// Offset in effect during standard time.
   std_offset:     FixedOffset,
-  // Offset from UTC during daylight saving time.
+  /// Offset in effect during daylight saving time.
   dst_offset:     FixedOffset,
-  // Transition from standard time to daylight saving time, given in local standard time.
+  /// Transition into standard time, expressed in the preceding daylight time.
   std_transition: Option<NaiveDateTime>,
-  // Transition from daylight saving time to standard time, given in local daylight saving time.
+  /// Transition into daylight saving time, expressed in the preceding standard time.
   dst_transition: Option<NaiveDateTime>,
 }
 
 impl TzInfo {
-  fn for_year(year: i32) -> Option<TzInfo> {
-    // The API limits years to 1601..=30827.
-    // Working with timezones and daylight saving time this far into the past or future makes
-    // little sense. But whatever is extrapolated for 1601 or 30827 is what can be extrapolated
-    // for years beyond.
-    let ref_year = year.clamp(1601, 30827) as u16;
-    let tz_info = unsafe {
-      let mut tz_info = MaybeUninit::<TIME_ZONE_INFORMATION>::uninit();
-      if GetTimeZoneInformationForYear(ref_year, ptr::null_mut(), tz_info.as_mut_ptr()) == 0 {
-        return None;
-      }
-      tz_info.assume_init()
-    };
-    let std_offset = (tz_info.Bias)
-      .checked_add(tz_info.StandardBias)
-      .and_then(|o| o.checked_mul(60))
-      .and_then(FixedOffset::west_opt)?;
-    let dst_offset = (tz_info.Bias)
-      .checked_add(tz_info.DaylightBias)
-      .and_then(|o| o.checked_mul(60))
-      .and_then(FixedOffset::west_opt)?;
-    Some(TzInfo {
-      std_offset,
-      dst_offset,
-      std_transition: naive_date_time_from_system_time(tz_info.StandardDate, year).ok()?,
-      dst_transition: naive_date_time_from_system_time(tz_info.DaylightDate, year).ok()?,
+  /// Read the current system timezone's annual rule and extrapolate it to the requested year.
+  #[cfg(windows)]
+  fn for_year(year: i32) -> Option<Self> {
+    // Limit the Windows lookup to its supported year range. For an earlier or later request,
+    // use the nearest endpoint's rule and resolve any recurring dates in the requested year.
+    let reference_year = u16::try_from(year.clamp(1601, 30_827)).ok()?;
+    let rule = time_zone_for_year(reference_year).ok()?;
+    Some(Self {
+      std_offset:     offset_from_bias(rule.bias, rule.standard_bias)?,
+      dst_offset:     offset_from_bias(rule.bias, rule.daylight_bias)?,
+      std_transition: transition_datetime(rule.standard_date, year).ok()?,
+      dst_transition: transition_datetime(rule.daylight_date, year).ok()?,
     })
+  }
+
+  /// Resolve a UTC instant against the annual transitions.
+  fn utc_offset(&self, utc: NaiveDateTime) -> FixedOffset {
+    // A transition is expressed in the offset in effect immediately before the change. Its
+    // corresponding UTC instant may lie in Chrono's calendar buffer even when the requested
+    // instant is within range. Keep that boundary so the interval comparison remains correct.
+    let standard = self
+      .std_transition
+      .map(|boundary| boundary.overflowing_sub_offset(self.dst_offset));
+    let daylight = self
+      .dst_transition
+      .map(|boundary| boundary.overflowing_sub_offset(self.std_offset));
+    let in_daylight = match (standard, daylight) {
+      (Some(end), Some(start)) if start < end => (start..end).contains(&utc),
+      // In the southern ordering, the daylight season spans the end of the year.
+      (Some(end), Some(start)) => !(end..start).contains(&utc),
+      (Some(end), None) => utc < end,
+      (None, Some(start)) => utc >= start,
+      (None, None) => false,
+    };
+    if in_daylight { self.dst_offset } else { self.std_offset }
+  }
+
+  /// Order transitions by UTC before classifying the wall time as unique, skipped, or repeated.
+  fn local_offset(&self, local: NaiveDateTime) -> MappedLocalTime<FixedOffset> {
+    let standard = self
+      .std_transition
+      .map(|boundary| Transition::new(boundary, self.dst_offset, self.std_offset));
+    let daylight = self
+      .dst_transition
+      .map(|boundary| Transition::new(boundary, self.std_offset, self.dst_offset));
+    match (standard, daylight) {
+      (Some(end), Some(start)) => match end.at_utc.cmp(&start.at_utc) {
+        Ordering::Less => lookup_with_dst_transitions(&[end, start], local),
+        Ordering::Greater => lookup_with_dst_transitions(&[start, end], local),
+        // The UTC lookup treats equal endpoints as an empty standard-time interval. Use the same
+        // offset here so the two lookup directions agree when Windows supplies coincident changes.
+        Ordering::Equal => MappedLocalTime::Single(self.dst_offset),
+      },
+      (Some(transition), None) | (None, Some(transition)) => lookup_with_dst_transitions(&[transition], local),
+      (None, None) => MappedLocalTime::Single(self.std_offset),
+    }
   }
 }
 
-/// Resolve a `SYSTEMTIME` object to an `Option<NaiveDateTime>`.
+/// Windows biases are minutes *west* of UTC; each seasonal bias is relative to the base bias.
+#[allow(
+  clippy::single_call_fn,
+  reason = "shares Windows bias-direction and overflow checks between the standard and daylight offsets; these callers are Windows-only"
+)]
+fn offset_from_bias(base: i32, seasonal: i32) -> Option<FixedOffset> {
+  let seconds = base.checked_add(seasonal)?.checked_mul(60)?;
+  FixedOffset::west_opt(seconds)
+}
+
+/// Interpret a populated Windows transition date.
 ///
-/// A `SYSTEMTIME` within a `TIME_ZONE_INFORMATION` struct can be zero to indicate there is no
-/// transition.
-/// If it has year, month and day values it is a concrete date.
-/// If the year is missing the `SYSTEMTIME` is a rule, which this method resolves for the provided
-/// year. A rule has a month, weekday, and nth weekday of the month as components.
+/// A nonzero rule year identifies a concrete date, so the weekday field is redundant. With a
+/// zero year, the fields identify the month, Sunday-based weekday and occurrence in the requested
+/// year. Occurrence five denotes the month's last occurrence, even in a four-occurrence month.
+fn transition_date(year: i32, rule_year: u16, rule_month: u16, day: u16, day_of_week: u16) -> Option<NaiveDate> {
+  let month = u32::from(rule_month);
+  if rule_year != 0 {
+    return NaiveDate::from_ymd_opt(i32::from(rule_year), month, u32::from(day));
+  }
+  weekday_in_transition_month(year, month, u8::try_from(day).ok()?, u8::try_from(day_of_week).ok()?)
+}
+
+/// Resolve a Windows transition to its local calendar reading.
 ///
-/// Returns `Err` if any of the values is invalid, which should never happen.
-fn naive_date_time_from_system_time(st: SYSTEMTIME, year: i32) -> Result<Option<NaiveDateTime>, ()> {
-  if st.wYear == 0 && st.wMonth == 0 {
+/// A zero year and month mark an absent transition. Other records must contain a valid date and
+/// clock time. Return the original fields on failure so an invalid rule remains distinguishable
+/// from a rule with no transition.
+#[cfg(windows)]
+fn transition_datetime(fields: SystemTimeFields, year: i32) -> Result<Option<NaiveDateTime>, SystemTimeFields> {
+  if (fields.year, fields.month) == (0, 0) {
     return Ok(None);
   }
-  let time = NaiveTime::from_hms_milli_opt(st.wHour as u32, st.wMinute as u32, st.wSecond as u32, st.wMilliseconds as u32).ok_or(())?;
-
-  if st.wYear != 0 {
-    // We have a concrete date.
-    let date = NaiveDate::from_ymd_opt(st.wYear as i32, st.wMonth as u32, st.wDay as u32).ok_or(())?;
-    return Ok(Some(date.and_time(time)));
-  }
-
-  // Resolve a rule with month, weekday, and nth weekday of the month to a date in the current
-  // year.
-  let weekday = match st.wDayOfWeek {
-    0 => Weekday::Sun,
-    1 => Weekday::Mon,
-    2 => Weekday::Tue,
-    3 => Weekday::Wed,
-    4 => Weekday::Thu,
-    5 => Weekday::Fri,
-    6 => Weekday::Sat,
-    _ => return Err(()),
-  };
-  let nth_day = match st.wDay {
-    1..=5 => st.wDay as u8,
-    _ => return Err(()),
-  };
-  let date = NaiveDate::from_weekday_of_month_opt(year, st.wMonth as u32, weekday, nth_day)
-    .or_else(|| NaiveDate::from_weekday_of_month_opt(year, st.wMonth as u32, weekday, 4))
-    .ok_or(())?; // `st.wMonth` must be invalid
-  Ok(Some(date.and_time(time)))
+  let calendar_day = transition_date(year, fields.year, fields.month, fields.day, fields.day_of_week).ok_or(fields)?;
+  calendar_day
+    .and_hms_milli_opt(
+      u32::from(fields.hour),
+      u32::from(fields.minute),
+      u32::from(fields.second),
+      u32::from(fields.milliseconds),
+    )
+    .map(Some)
+    .ok_or(fields)
 }
 
 #[cfg(test)]
 mod tests {
-  use std::mem::MaybeUninit;
-  use std::ptr;
+  //! Calendar rules and the independent Windows local-to-UTC oracle.
 
-  use crate::DateTime;
-  use crate::Datelike;
+  use strict_test_support::ComparisonFailure;
+  use strict_test_support::OptionFailure;
+  use strict_test_support::ensure_eq;
+  use strict_test_support::ensure_some;
+
+  use super::TzInfo;
+  use super::offset_from_bias;
+  use super::transition_date;
   use crate::FixedOffset;
-  use crate::Local;
+  use crate::MappedLocalTime;
   use crate::NaiveDate;
   use crate::NaiveDateTime;
-  use crate::TimeDelta;
-  use crate::TimeZone;
-  use crate::Timelike;
-  use crate::offset::local::win_bindings::FILETIME;
-  use crate::offset::local::win_bindings::SYSTEMTIME;
-  use crate::offset::local::win_bindings::SystemTimeToFileTime;
-  use crate::offset::local::win_bindings::TzSpecificLocalTimeToSystemTime;
+
+  /// Resolved dates, including rejected Windows fields.
+  type Dates = [Option<NaiveDate>; 10];
 
   #[test]
-  fn verify_against_tz_specific_local_time_to_system_time() {
-    // The implementation in Windows itself is the source of truth on how to work with the OS
-    // timezone information. This test compares for every hour over a period of 125 years our
-    // implementation to `TzSpecificLocalTimeToSystemTime`.
-    //
-    // This uses parts of a previous Windows `Local` implementation in chrono.
-    fn from_local_time(dt: &NaiveDateTime) -> DateTime<Local> {
-      let st = system_time_from_naive_date_time(dt);
-      let utc_time = local_to_utc_time(&st);
-      let utc_secs = system_time_as_unix_seconds(&utc_time);
-      let local_secs = system_time_as_unix_seconds(&st);
-      let offset = (local_secs - utc_secs) as i32;
-      let offset = FixedOffset::east_opt(offset).unwrap();
-      DateTime::from_naive_utc_and_offset(*dt - offset, offset)
-    }
-    fn system_time_from_naive_date_time(dt: &NaiveDateTime) -> SYSTEMTIME {
-      SYSTEMTIME {
-        // Valid values: 1601-30827
-        wYear:         dt.year() as u16,
-        // Valid values:1-12
-        wMonth:        dt.month() as u16,
-        // Valid values: 0-6, starting Sunday.
-        // NOTE: enum returns 1-7, starting Monday, so we are
-        // off here, but this is not currently used in local.
-        wDayOfWeek:    dt.weekday() as u16,
-        // Valid values: 1-31
-        wDay:          dt.day() as u16,
-        // Valid values: 0-23
-        wHour:         dt.hour() as u16,
-        // Valid values: 0-59
-        wMinute:       dt.minute() as u16,
-        // Valid values: 0-59
-        wSecond:       dt.second() as u16,
-        // Valid values: 0-999
-        wMilliseconds: 0,
-      }
-    }
-    fn local_to_utc_time(local: &SYSTEMTIME) -> SYSTEMTIME {
-      let mut sys_time = MaybeUninit::<SYSTEMTIME>::uninit();
-      unsafe { TzSpecificLocalTimeToSystemTime(ptr::null(), local, sys_time.as_mut_ptr()) };
-      // SAFETY: TzSpecificLocalTimeToSystemTime must have succeeded at this point, so we can
-      // assume the value is initialized.
-      unsafe { sys_time.assume_init() }
-    }
-    const HECTONANOSECS_IN_SEC: i64 = 10_000_000;
-    const HECTONANOSEC_TO_UNIX_EPOCH: i64 = 11_644_473_600 * HECTONANOSECS_IN_SEC;
-    fn system_time_as_unix_seconds(st: &SYSTEMTIME) -> i64 {
-      let mut init = MaybeUninit::<FILETIME>::uninit();
-      unsafe {
-        SystemTimeToFileTime(st, init.as_mut_ptr());
-      }
-      // SystemTimeToFileTime must have succeeded at this point, so we can assume the value is
-      // initialized.
-      let filetime = unsafe { init.assume_init() };
-      let bit_shift = ((filetime.dwHighDateTime as u64) << 32) | (filetime.dwLowDateTime as u64);
-      (bit_shift as i64 - HECTONANOSEC_TO_UNIX_EPOCH) / HECTONANOSECS_IN_SEC
+  fn resolves_absolute_and_recurring_transition_dates() -> Result<(), ComparisonFailure<Dates, Dates>> {
+    let dates = [
+      transition_date(2100, 2024, 2, 29, 99),
+      transition_date(2024, 0, 3, 2, 0),
+      transition_date(2021, 0, 2, 5, 0),
+      transition_date(2024, 0, 2, 5, 4),
+      transition_date(2024, 0, 6, 1, 6),
+      transition_date(2024, 0, 2, 5, 7),
+      transition_date(2024, 0, 2, 0, 0),
+      transition_date(2024, 0, 2, 6, 0),
+      transition_date(2024, 0, 13, 1, 0),
+      transition_date(2024, 2023, 2, 29, 0),
+    ];
+    let expected = [
+      NaiveDate::from_ymd_opt(2024, 2, 29),
+      NaiveDate::from_ymd_opt(2024, 3, 10),
+      NaiveDate::from_ymd_opt(2021, 2, 28),
+      NaiveDate::from_ymd_opt(2024, 2, 29),
+      NaiveDate::from_ymd_opt(2024, 6, 1),
+      None,
+      None,
+      None,
+      None,
+      None,
+    ];
+    ensure_eq(dates, expected, "Windows absolute dates and Sunday-based nth weekdays").map(drop)
+  }
+
+  /// Offsets obtained from native minute biases.
+  type Biases = [Option<FixedOffset>; 6];
+
+  #[test]
+  fn rejects_overflow_and_out_of_range_biases() -> Result<(), ComparisonFailure<Biases, Biases>> {
+    let actual =
+      [(0, 0), (60, -30), (-60, -30), (i32::MAX, 1), (i32::MAX, 0), (1440, 0)].map(|(base, seasonal)| offset_from_bias(base, seasonal));
+    let expected = [
+      FixedOffset::west_opt(0),
+      FixedOffset::west_opt(1800),
+      FixedOffset::east_opt(5400),
+      None,
+      None,
+      None,
+    ];
+    ensure_eq(
+      actual,
+      expected,
+      "convert westward biases to signed offsets only when representable",
+    )
+    .map(drop)
+  }
+
+  /// Results for UTC and local queries on the same year's rules.
+  type Offsets = (FixedOffset, MappedLocalTime<FixedOffset>);
+
+  /// One result for each synthetic annual-rule query.
+  type RuleResults = [Offsets; 12];
+
+  /// Invalid test inputs or mismatches in Chrono's interpretation of the annual rule.
+  #[derive(Debug, thiserror::Error)]
+  enum RuleError {
+    /// A synthetic offset exceeded Chrono's range.
+    #[error(transparent)]
+    Offset(#[from] OptionFailure<FixedOffset>),
+    /// A transition or sample could not be constructed.
+    #[error(transparent)]
+    DateTime(#[from] OptionFailure<NaiveDateTime>),
+    /// The observed UTC or local mapping differed from the expected mapping.
+    #[error(transparent)]
+    Mappings(#[from] Box<ComparisonFailure<RuleResults, RuleResults>>),
+  }
+
+  #[test]
+  fn resolves_northern_southern_single_and_absent_transitions() -> Result<(), RuleError> {
+    let standard = ensure_some(FixedOffset::east_opt(0), "standard offset")?;
+    let daylight = ensure_some(FixedOffset::east_opt(3600), "daylight offset")?;
+    let instant = |month, hour, minute| NaiveDate::from_ymd_opt(2024, month, 1)?.and_hms_opt(hour, minute, 0);
+    let spring = ensure_some(instant(3, 2, 0), "spring transition")?;
+    let autumn = ensure_some(instant(10, 2, 0), "autumn transition")?;
+    let summer = ensure_some(instant(6, 12, 0), "UTC sample between transitions")?;
+    let gap = ensure_some(instant(3, 2, 30), "local time in the spring gap")?;
+    let fold = ensure_some(instant(10, 1, 30), "local time in the autumn fold")?;
+    let standard_start = ensure_some(instant(10, 1, 0), "UTC instant of the autumn transition")?;
+    let coincident = ensure_some(instant(3, 3, 0), "standard transition at the same UTC instant as spring")?;
+    let rules = |std_transition, dst_transition| TzInfo {
+      std_offset: standard,
+      dst_offset: daylight,
+      std_transition,
+      dst_transition,
+    };
+    let samples = [
+      (rules(Some(autumn), Some(spring)), summer, gap),
+      (rules(Some(autumn), Some(spring)), spring, fold),
+      (rules(Some(autumn), Some(spring)), standard_start, summer),
+      (rules(Some(autumn), Some(spring)), summer, spring),
+      (rules(Some(autumn), Some(spring)), summer, coincident),
+      (rules(Some(autumn), Some(spring)), summer, standard_start),
+      (rules(Some(autumn), Some(spring)), summer, autumn),
+      (rules(Some(spring), Some(autumn)), summer, summer),
+      (rules(Some(autumn), None), summer, fold),
+      (rules(None, Some(spring)), summer, gap),
+      (rules(None, None), summer, gap),
+      (rules(Some(coincident), Some(spring)), summer, gap),
+    ];
+    let actual = samples.map(|(zone, utc, local)| (zone.utc_offset(utc), zone.local_offset(local)));
+    let expected = [
+      (daylight, MappedLocalTime::None),
+      (daylight, MappedLocalTime::Ambiguous(daylight, standard)),
+      (standard, MappedLocalTime::Single(daylight)),
+      (daylight, MappedLocalTime::None),
+      (daylight, MappedLocalTime::Single(daylight)),
+      (daylight, MappedLocalTime::Ambiguous(daylight, standard)),
+      (daylight, MappedLocalTime::Single(standard)),
+      (standard, MappedLocalTime::Single(standard)),
+      (daylight, MappedLocalTime::Ambiguous(daylight, standard)),
+      (daylight, MappedLocalTime::None),
+      (standard, MappedLocalTime::Single(standard)),
+      (daylight, MappedLocalTime::Single(daylight)),
+    ];
+    ensure_eq(actual, expected, "annual rules resolve UTC instants, local gaps and folds")
+      .map(drop)
+      .map_err(Box::new)
+      .map_err(RuleError::from)
+  }
+
+  #[cfg(windows)]
+  mod native {
+    use core::num::TryFromIntError;
+    use std::io;
+
+    use strict_test_support::ComparisonFailure;
+    use strict_test_support::OptionFailure;
+    use strict_test_support::PredicateFailure;
+    use strict_test_support::ensure_eq;
+    use strict_test_support::ensure_some;
+    use strict_test_support::ensure_that;
+    use strict_windows::time_zone::SystemTimeFields;
+    use strict_windows::time_zone::local_time_to_utc;
+
+    use crate::Datelike as _;
+    use crate::Local;
+    use crate::NaiveDate;
+    use crate::NaiveDateTime;
+    use crate::TimeDelta;
+    use crate::TimeZone as _;
+    use crate::Timelike as _;
+    use crate::offset::local::windows::transition_datetime;
+
+    /// Optional transition instants and the original native fields for malformed records.
+    type TransitionResults = [Result<Option<NaiveDateTime>, SystemTimeFields>; 4];
+
+    #[test]
+    fn distinguishes_missing_transitions_from_malformed_rules() -> Result<(), Box<ComparisonFailure<TransitionResults, TransitionResults>>>
+    {
+      let missing = SystemTimeFields::default();
+      let recurring = SystemTimeFields {
+        month: 3,
+        day: 2,
+        day_of_week: 0,
+        hour: 2,
+        minute: 15,
+        milliseconds: 250,
+        ..missing
+      };
+      let bad_time = SystemTimeFields {
+        hour: 24,
+        ..recurring
+      };
+      let bad_date = SystemTimeFields {
+        year: 2023,
+        month: 2,
+        day: 29,
+        ..recurring
+      };
+      let actual = [missing, recurring, bad_time, bad_date].map(|fields| transition_datetime(fields, 2024));
+      let instant = NaiveDate::from_ymd_opt(2024, 3, 10).and_then(|day| day.and_hms_milli_opt(2, 15, 0, 250));
+      ensure_eq(
+        actual,
+        [Ok(None), Ok(instant), Err(bad_time), Err(bad_date)],
+        "native transition fields",
+      )
+      .map(drop)
+      .map_err(Box::new)
     }
 
-    let mut date = NaiveDate::from_ymd_opt(1975, 1, 1).unwrap().and_hms_opt(0, 30, 0).unwrap();
+    /// Calendar construction, Win32 field conversion, or oracle comparison failed.
+    #[derive(Debug, thiserror::Error)]
+    enum OracleError {
+      /// The start of the range or its next hourly sample was unrepresentable.
+      #[error(transparent)]
+      DateTime(#[from] OptionFailure<NaiveDateTime>),
+      /// The hourly sample interval was unrepresentable.
+      #[error(transparent)]
+      Interval(#[from] OptionFailure<TimeDelta>),
+      /// A calendar field did not fit the Win32 representation.
+      #[error(transparent)]
+      Field(#[from] TryFromIntError),
+      /// Windows rejected the local fields submitted to the oracle.
+      #[error("Windows could not convert {local:?} to UTC")]
+      Windows {
+        /// The exact local calendar reading supplied to Windows.
+        local:  SystemTimeFields,
+        /// The original Win32 failure.
+        #[source]
+        source: io::Error,
+      },
+      /// Windows and Chrono returned different UTC fields for the same local time.
+      #[error("UTC conversion differed for {local:?}")]
+      Comparison {
+        /// The exact local calendar reading supplied to both implementations.
+        local:  SystemTimeFields,
+        /// Both observed sets of UTC fields.
+        #[source]
+        source: ComparisonFailure<SystemTimeFields, SystemTimeFields>,
+      },
+      /// The system timezone supplied no comparable local time in the interval.
+      #[error(transparent)]
+      SampleCount(#[from] PredicateFailure<u32>),
+    }
 
-    while date.year() < 2078 {
-      // Windows doesn't handle non-existing dates, it just treats it as valid.
-      if let Some(our_result) = Local.from_local_datetime(&date).earliest() {
-        assert_eq!(from_local_time(&date), our_result);
+    /// Express a Chrono calendar reading in Win32 units with Sunday as weekday zero.
+    fn calendar_fields(date: NaiveDateTime) -> Result<SystemTimeFields, TryFromIntError> {
+      Ok(SystemTimeFields {
+        year:         u16::try_from(date.year())?,
+        month:        u16::try_from(date.month())?,
+        day_of_week:  u16::try_from(date.weekday().num_days_from_sunday())?,
+        day:          u16::try_from(date.day())?,
+        hour:         u16::try_from(date.hour())?,
+        minute:       u16::try_from(date.minute())?,
+        second:       u16::try_from(date.second())?,
+        milliseconds: u16::try_from(date.and_utc().timestamp_subsec_millis())?,
+      })
+    }
+
+    #[test]
+    fn verify_against_tz_specific_local_time_to_system_time() -> Result<(), OracleError> {
+      let mut date = ensure_some(
+        NaiveDate::from_ymd_opt(1975, 1, 1).and_then(|day| day.and_hms_opt(0, 30, 0)),
+        "first sample",
+      )?;
+      let hour = ensure_some(TimeDelta::try_hours(1), "hourly interval")?;
+      let mut compared = 0_u32;
+      while date.year() < 2078 {
+        // Windows chooses an instant for gaps. Compare only wall times that Chrono can map.
+        if let Some(instant) = Local.resolve_local_datetime(date).earliest() {
+          let local = calendar_fields(date)?;
+          let expected = local_time_to_utc(&local).map_err(|source| OracleError::Windows {
+            local,
+            source,
+          })?;
+          ensure_eq(
+            calendar_fields(instant.naive_utc())?,
+            expected,
+            "hourly UTC conversion agrees with Windows",
+          )
+          .map(drop)
+          .map_err(|source| OracleError::Comparison {
+            local,
+            source,
+          })?;
+          compared = compared.saturating_add(1);
+        }
+        date = ensure_some(date.checked_add_signed(hour), "next hourly sample")?;
       }
-      date += TimeDelta::try_hours(1).unwrap();
+      ensure_that(compared, "at least one local time was compared with Windows", |count| *count > 0)
+        .map(drop)
+        .map_err(OracleError::from)
     }
   }
 }

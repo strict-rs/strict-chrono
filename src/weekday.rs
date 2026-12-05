@@ -1,3 +1,5 @@
+#[cfg(any(feature = "std", feature = "core-error"))]
+use core::error::Error;
 use core::fmt;
 
 #[cfg(feature = "rkyv")]
@@ -17,21 +19,32 @@ use crate::OutOfRange;
 ///
 /// # Example
 /// ```
+/// # fn main() -> impl std::process::Termination {
 /// use chrono::Weekday;
 ///
-/// let monday = "Monday".parse::<Weekday>().unwrap();
-/// assert_eq!(monday, Weekday::Mon);
-///
-/// let sunday = Weekday::try_from(6).unwrap();
-/// assert_eq!(sunday, Weekday::Sun);
-///
-/// assert_eq!(sunday.num_days_from_monday(), 6); // starts counting with Monday = 0
-/// assert_eq!(sunday.number_from_monday(), 7); // starts counting with Monday = 1
-/// assert_eq!(sunday.num_days_from_sunday(), 0); // starts counting with Sunday = 0
-/// assert_eq!(sunday.number_from_sunday(), 1); // starts counting with Sunday = 1
-///
-/// assert_eq!(sunday.succ(), monday);
-/// assert_eq!(sunday.pred(), Weekday::Sat);
+/// let monday = "Monday".parse::<Weekday>();
+/// let sunday = Weekday::try_from(6);
+/// let numbers = sunday.map(|day| {
+///   [
+///     day.num_days_from_monday(),
+///     day.number_from_monday(),
+///     day.num_days_from_sunday(),
+///     day.number_from_sunday(),
+///   ]
+/// });
+/// let neighbors = sunday.map(|day| [day.succ(), day.pred()]);
+/// strict_test_support::ensure_eq(
+///   (monday, sunday, numbers, neighbors),
+///   (
+///     Ok(Weekday::Mon),
+///     Ok(Weekday::Sun),
+///     Ok([6, 7, 0, 1]),
+///     Ok([Weekday::Mon, Weekday::Sat]),
+///   ),
+///   "Sunday's numbering and its neighbors",
+/// )
+/// .map(drop)
+/// # }
 /// ```
 #[derive(PartialEq, Eq, Copy, Clone, Debug, Hash)]
 #[cfg_attr(
@@ -40,7 +53,6 @@ use crate::OutOfRange;
   rkyv(compare(PartialEq), derive(Clone, Copy, PartialEq, Eq, Debug, Hash))
 )]
 #[cfg_attr(all(feature = "arbitrary", feature = "std"), derive(arbitrary::Arbitrary))]
-#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub enum Weekday {
   /// Monday.
   Mon = 0,
@@ -58,7 +70,58 @@ pub enum Weekday {
   Sun = 6,
 }
 
+#[cfg(feature = "defmt")]
+crate::defmt_enum! {
+  Weekday;
+  Self::Mon => "Mon";
+  Self::Tue => "Tue";
+  Self::Wed => "Wed";
+  Self::Thu => "Thu";
+  Self::Fri => "Fri";
+  Self::Sat => "Sat";
+  Self::Sun => "Sun";
+}
+
 impl Weekday {
+  /// Reference weekdays in Monday-first order for calendar and iterator tests.
+  #[cfg(test)]
+  pub(crate) const MONDAY_FIRST: [Self; 7] = [Self::Mon, Self::Tue, Self::Wed, Self::Thu, Self::Fri, Self::Sat, Self::Sun];
+
+  /// The full English spelling accepted by the calendar-name parser.
+  pub(crate) const fn name(self) -> &'static str {
+    match self {
+      Self::Mon => "Monday",
+      Self::Tue => "Tuesday",
+      Self::Wed => "Wednesday",
+      Self::Thu => "Thursday",
+      Self::Fri => "Friday",
+      Self::Sat => "Saturday",
+      Self::Sun => "Sunday",
+    }
+  }
+
+  /// Decode a zero-based weekday ordinal, as used by calendar masks and numeric conversions.
+  pub(crate) const fn from_monday_index(ordinal: u32) -> Option<Self> {
+    if ordinal < 7 {
+      Some(Self::days_after_monday(ordinal))
+    } else {
+      None
+    }
+  }
+
+  /// Weekday reached after any number of whole days starting on Monday.
+  pub(crate) const fn days_after_monday(days: u32) -> Self {
+    match days.rem_euclid(7) {
+      0 => Self::Mon,
+      1 => Self::Tue,
+      2 => Self::Wed,
+      3 => Self::Thu,
+      4 => Self::Fri,
+      5 => Self::Sat,
+      _ => Self::Sun,
+    }
+  }
+
   /// The next day in the week.
   ///
   /// `w`:        | `Mon` | `Tue` | `Wed` | `Thu` | `Fri` | `Sat` | `Sun`
@@ -66,16 +129,8 @@ impl Weekday {
   /// `w.succ()`: | `Tue` | `Wed` | `Thu` | `Fri` | `Sat` | `Sun` | `Mon`
   #[inline]
   #[must_use]
-  pub const fn succ(&self) -> Weekday {
-    match *self {
-      Weekday::Mon => Weekday::Tue,
-      Weekday::Tue => Weekday::Wed,
-      Weekday::Wed => Weekday::Thu,
-      Weekday::Thu => Weekday::Fri,
-      Weekday::Fri => Weekday::Sat,
-      Weekday::Sat => Weekday::Sun,
-      Weekday::Sun => Weekday::Mon,
-    }
+  pub const fn succ(self) -> Self {
+    Self::days_after_monday(self.number_from_monday())
   }
 
   /// The previous day in the week.
@@ -85,16 +140,8 @@ impl Weekday {
   /// `w.pred()`: | `Sun` | `Mon` | `Tue` | `Wed` | `Thu` | `Fri` | `Sat`
   #[inline]
   #[must_use]
-  pub const fn pred(&self) -> Weekday {
-    match *self {
-      Weekday::Mon => Weekday::Sun,
-      Weekday::Tue => Weekday::Mon,
-      Weekday::Wed => Weekday::Tue,
-      Weekday::Thu => Weekday::Wed,
-      Weekday::Fri => Weekday::Thu,
-      Weekday::Sat => Weekday::Fri,
-      Weekday::Sun => Weekday::Sat,
-    }
+  pub const fn pred(self) -> Self {
+    Self::days_after_monday(self.num_days_from_monday().saturating_add(6))
   }
 
   /// Returns a day-of-week number starting from Monday = 1. (ISO 8601 weekday number)
@@ -103,8 +150,9 @@ impl Weekday {
   /// ------------------------- | ----- | ----- | ----- | ----- | ----- | ----- | -----
   /// `w.number_from_monday()`: | 1     | 2     | 3     | 4     | 5     | 6     | 7
   #[inline]
-  pub const fn number_from_monday(&self) -> u32 {
-    self.days_since(Weekday::Mon) + 1
+  #[must_use]
+  pub const fn number_from_monday(self) -> u32 {
+    self.num_days_from_monday().saturating_add(1)
   }
 
   /// Returns a day-of-week number starting from Sunday = 1.
@@ -113,8 +161,9 @@ impl Weekday {
   /// ------------------------- | ----- | ----- | ----- | ----- | ----- | ----- | -----
   /// `w.number_from_sunday()`: | 2     | 3     | 4     | 5     | 6     | 7     | 1
   #[inline]
-  pub const fn number_from_sunday(&self) -> u32 {
-    self.days_since(Weekday::Sun) + 1
+  #[must_use]
+  pub const fn number_from_sunday(self) -> u32 {
+    self.num_days_from_sunday().saturating_add(1)
   }
 
   /// Returns a day-of-week number starting from Monday = 0.
@@ -126,19 +175,34 @@ impl Weekday {
   /// # Example
   ///
   /// ```
-  /// # #[cfg(feature = "clock")] {
-  /// # use chrono::{Local, Datelike};
+  /// use chrono::Weekday;
+  /// # fn main() -> impl std::process::Termination {
   /// // MTWRFSU is occasionally used as a single-letter abbreviation of the weekdays.
   /// // Use `num_days_from_monday` to index into the array.
   /// const MTWRFSU: [char; 7] = ['M', 'T', 'W', 'R', 'F', 'S', 'U'];
   ///
-  /// let today = Local::now().weekday();
-  /// println!("{}", MTWRFSU[today.num_days_from_monday() as usize]);
+  /// let position = usize::try_from(Weekday::Thu.num_days_from_monday()).ok();
+  /// let abbreviation = position.and_then(|index| MTWRFSU.get(index)).copied();
+  /// strict_test_support::ensure_eq(
+  ///   abbreviation,
+  ///   Some('R'),
+  ///   "Thursday's one-letter abbreviation",
+  /// )
+  /// .map(drop)
   /// # }
   /// ```
   #[inline]
-  pub const fn num_days_from_monday(&self) -> u32 {
-    self.days_since(Weekday::Mon)
+  #[must_use]
+  pub const fn num_days_from_monday(self) -> u32 {
+    match self {
+      Self::Mon => 0,
+      Self::Tue => 1,
+      Self::Wed => 2,
+      Self::Thu => 3,
+      Self::Fri => 4,
+      Self::Sat => 5,
+      Self::Sun => 6,
+    }
   }
 
   /// Returns a day-of-week number starting from Sunday = 0.
@@ -147,8 +211,9 @@ impl Weekday {
   /// --------------------------- | ----- | ----- | ----- | ----- | ----- | ----- | -----
   /// `w.num_days_from_sunday()`: | 1     | 2     | 3     | 4     | 5     | 6     | 0
   #[inline]
-  pub const fn num_days_from_sunday(&self) -> u32 {
-    self.days_since(Weekday::Sun)
+  #[must_use]
+  pub const fn num_days_from_sunday(self) -> u32 {
+    self.days_since(Self::Sun)
   }
 
   /// The number of days since the given day.
@@ -156,28 +221,42 @@ impl Weekday {
   /// # Examples
   ///
   /// ```
-  /// use chrono::Weekday::*;
-  /// assert_eq!(Mon.days_since(Mon), 0);
-  /// assert_eq!(Sun.days_since(Tue), 5);
-  /// assert_eq!(Wed.days_since(Sun), 3);
+  /// # fn main() -> impl std::process::Termination {
+  /// use chrono::Weekday::Mon;
+  /// use chrono::Weekday::Sun;
+  /// use chrono::Weekday::Tue;
+  /// use chrono::Weekday::Wed;
+  /// strict_test_support::ensure_eq(
+  ///   [Mon.days_since(Mon), Sun.days_since(Tue), Wed.days_since(Sun)],
+  ///   [0, 5, 3],
+  ///   "day counts wrap around the end of a week",
+  /// )
+  /// .map(drop)
+  /// # }
   /// ```
-  pub const fn days_since(&self, other: Weekday) -> u32 {
-    let lhs = *self as u32;
-    let rhs = other as u32;
-    if lhs < rhs { 7 + lhs - rhs } else { lhs - rhs }
+  #[must_use]
+  pub const fn days_since(self, other: Self) -> u32 {
+    let ordinal = self.num_days_from_monday();
+    let start = other.num_days_from_monday();
+    let distance = ordinal.abs_diff(start);
+    if ordinal < start {
+      7_u32.saturating_sub(distance)
+    } else {
+      distance
+    }
   }
 }
 
 impl fmt::Display for Weekday {
-  fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     f.pad(match *self {
-      Weekday::Mon => "Mon",
-      Weekday::Tue => "Tue",
-      Weekday::Wed => "Wed",
-      Weekday::Thu => "Thu",
-      Weekday::Fri => "Fri",
-      Weekday::Sat => "Sat",
-      Weekday::Sun => "Sun",
+      Self::Mon => "Mon",
+      Self::Tue => "Tue",
+      Self::Wed => "Wed",
+      Self::Thu => "Thu",
+      Self::Fri => "Fri",
+      Self::Sat => "Sat",
+      Self::Sun => "Sun",
     })
   }
 }
@@ -188,17 +267,8 @@ impl fmt::Display for Weekday {
 impl TryFrom<u8> for Weekday {
   type Error = OutOfRange;
 
-  fn try_from(value: u8) -> Result<Self, Self::Error> {
-    match value {
-      0 => Ok(Weekday::Mon),
-      1 => Ok(Weekday::Tue),
-      2 => Ok(Weekday::Wed),
-      3 => Ok(Weekday::Thu),
-      4 => Ok(Weekday::Fri),
-      5 => Ok(Weekday::Sat),
-      6 => Ok(Weekday::Sun),
-      _ => Err(OutOfRange::new()),
-    }
+  fn try_from(ordinal: u8) -> Result<Self, Self::Error> {
+    Self::from_monday_index(u32::from(ordinal)).ok_or_else(OutOfRange::new)
   }
 }
 
@@ -207,215 +277,166 @@ impl TryFrom<u8> for Weekday {
 /// Do not heavily depend on this though; use explicit methods whenever possible.
 impl num_traits::FromPrimitive for Weekday {
   #[inline]
-  fn from_i64(n: i64) -> Option<Weekday> {
-    match n {
-      0 => Some(Weekday::Mon),
-      1 => Some(Weekday::Tue),
-      2 => Some(Weekday::Wed),
-      3 => Some(Weekday::Thu),
-      4 => Some(Weekday::Fri),
-      5 => Some(Weekday::Sat),
-      6 => Some(Weekday::Sun),
-      _ => None,
-    }
+  fn from_i64(ordinal: i64) -> Option<Self> {
+    Self::try_from(u8::try_from(ordinal).ok()?).ok()
   }
 
   #[inline]
-  fn from_u64(n: u64) -> Option<Weekday> {
-    match n {
-      0 => Some(Weekday::Mon),
-      1 => Some(Weekday::Tue),
-      2 => Some(Weekday::Wed),
-      3 => Some(Weekday::Thu),
-      4 => Some(Weekday::Fri),
-      5 => Some(Weekday::Sat),
-      6 => Some(Weekday::Sun),
-      _ => None,
-    }
+  fn from_u64(ordinal: u64) -> Option<Self> {
+    Self::try_from(u8::try_from(ordinal).ok()?).ok()
   }
 }
 
 /// An error resulting from reading `Weekday` value with `FromStr`.
-#[derive(Clone, PartialEq, Eq)]
-pub struct ParseWeekdayError {
-  pub(crate) _dummy: (),
-}
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ParseWeekdayError;
 
-#[cfg(all(not(feature = "std"), feature = "core-error"))]
-impl core::error::Error for ParseWeekdayError {}
-
-#[cfg(feature = "std")]
-impl std::error::Error for ParseWeekdayError {}
+#[cfg(any(feature = "std", feature = "core-error"))]
+impl Error for ParseWeekdayError {}
 
 impl fmt::Display for ParseWeekdayError {
-  fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-    f.write_fmt(format_args!("{self:?}"))
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.write_str("short or long weekday names expected")
   }
 }
 
 impl fmt::Debug for ParseWeekdayError {
-  fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-    write!(f, "ParseWeekdayError {{ .. }}")
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.write_str("ParseWeekdayError { .. }")
   }
 }
 
 #[cfg(feature = "defmt")]
 impl defmt::Format for ParseWeekdayError {
-  fn format(&self, fmt: defmt::Formatter) {
-    defmt::write!(fmt, "ParseWeekdayError {{ .. }}")
+  fn format(&self, fmt: defmt::Formatter<'_>) {
+    defmt::write!(fmt, "ParseWeekdayError {{ .. }}");
   }
 }
 
 // the actual `FromStr` implementation is in the `format` module to leverage the existing code
 
+/// Serde support for English weekday names.
 #[cfg(feature = "serde")]
 mod weekday_serde {
-  use core::fmt;
-
-  use serde::de;
-  use serde::ser;
-
   use super::Weekday;
 
-  impl ser::Serialize for Weekday {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-      S: ser::Serializer,
-    {
-      serializer.collect_str(&self)
-    }
-  }
-
-  struct WeekdayVisitor;
-
-  impl de::Visitor<'_> for WeekdayVisitor {
-    type Value = Weekday;
-
-    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-      f.write_str("Weekday")
-    }
-
-    fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
-    where
-      E: de::Error,
-    {
-      value.parse().map_err(|_| E::custom("short or long weekday names expected"))
-    }
-  }
-
-  impl<'de> de::Deserialize<'de> for Weekday {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-      D: de::Deserializer<'de>,
-    {
-      deserializer.deserialize_str(WeekdayVisitor)
-    }
-  }
+  crate::serde::calendar_text_serde!(Weekday, "Weekday", |reading| reading);
 }
 
 #[cfg(test)]
 mod tests {
+  use core::iter::successors;
+
+  use num_traits::FromPrimitive as _;
+  use strict_test_support::PredicateFailure;
+  use strict_test_support::ensure_eq;
+  use strict_test_support::ensure_that;
+
   use super::Weekday;
+  #[cfg(feature = "rkyv-validation")]
+  use crate::rkyv::ArchiveFailure;
+  #[cfg(feature = "rkyv-validation")]
+  use crate::rkyv::check_archives;
+
+  /// Monday-first ordering of the seven civil weekdays.
+  const WEEK: [Weekday; 7] = Weekday::MONDAY_FIRST;
+
+  /// Base, comparison day, observed distance, and independent expected distance.
+  type Distances = Vec<(Weekday, Weekday, u32, u32)>;
 
   #[test]
-  fn test_days_since() {
-    for i in 0..7 {
-      let base_day = Weekday::try_from(i).unwrap();
-
-      assert_eq!(base_day.num_days_from_monday(), base_day.days_since(Weekday::Mon));
-      assert_eq!(base_day.num_days_from_sunday(), base_day.days_since(Weekday::Sun));
-
-      assert_eq!(base_day.days_since(base_day), 0);
-
-      assert_eq!(base_day.days_since(base_day.pred()), 1);
-      assert_eq!(base_day.days_since(base_day.pred().pred()), 2);
-      assert_eq!(base_day.days_since(base_day.pred().pred().pred()), 3);
-      assert_eq!(base_day.days_since(base_day.pred().pred().pred().pred()), 4);
-      assert_eq!(base_day.days_since(base_day.pred().pred().pred().pred().pred()), 5);
-      assert_eq!(base_day.days_since(base_day.pred().pred().pred().pred().pred().pred()), 6);
-
-      assert_eq!(base_day.days_since(base_day.succ()), 6);
-      assert_eq!(base_day.days_since(base_day.succ().succ()), 5);
-      assert_eq!(base_day.days_since(base_day.succ().succ().succ()), 4);
-      assert_eq!(base_day.days_since(base_day.succ().succ().succ().succ()), 3);
-      assert_eq!(base_day.days_since(base_day.succ().succ().succ().succ().succ()), 2);
-      assert_eq!(base_day.days_since(base_day.succ().succ().succ().succ().succ().succ()), 1);
+  fn test_days_since() -> Result<(), PredicateFailure<Distances>> {
+    let mut distances = Vec::new();
+    for base in WEEK {
+      distances.push((base, Weekday::Mon, base.num_days_from_monday(), base.days_since(Weekday::Mon)));
+      distances.push((base, Weekday::Sun, base.num_days_from_sunday(), base.days_since(Weekday::Sun)));
+      let forward = successors(Some(base), |day| Some(day.succ())).zip([0, 6, 5, 4, 3, 2, 1]);
+      let backward = successors(Some(base), |day| Some(day.pred())).zip(0..7);
+      distances.extend(
+        forward
+          .chain(backward)
+          .map(|(other, expected)| (base, other, base.days_since(other), expected)),
+      );
     }
+    ensure_that(distances, "weekday distances in both directions", |observed| {
+      observed.iter().all(|&(_, _, actual, expected)| actual == expected)
+    })
+    .map(drop)
   }
 
   #[test]
-  fn test_formatting_alignment() {
-    // No exhaustive testing here as we just delegate the
-    // implementation to Formatter::pad. Just some basic smoke
-    // testing to ensure that it's in fact being done.
-    assert_eq!(format!("{:x>7}", Weekday::Mon), "xxxxMon");
-    assert_eq!(format!("{:^7}", Weekday::Mon), "  Mon  ");
-    assert_eq!(format!("{:Z<7}", Weekday::Mon), "MonZZZZ");
-  }
-
-  #[test]
-  #[cfg(feature = "serde")]
-  fn test_serde_serialize() {
-    use Weekday::*;
-    use serde_json::to_string;
-
-    let cases: Vec<(Weekday, &str)> = vec![
-      (Mon, "\"Mon\""),
-      (Tue, "\"Tue\""),
-      (Wed, "\"Wed\""),
-      (Thu, "\"Thu\""),
-      (Fri, "\"Fri\""),
-      (Sat, "\"Sat\""),
-      (Sun, "\"Sun\""),
+  fn numeric_conversions_reject_out_of_range_ordinals() -> crate::ComparisonTest<[Option<Weekday>; 6]> {
+    let actual = [
+      Weekday::from_i64(0),
+      Weekday::from_u64(6),
+      Weekday::from_i64(-1),
+      Weekday::from_u64(7),
+      Weekday::from_i64(i64::MIN),
+      Weekday::from_u64(0x1_0000_0000),
     ];
-
-    for (weekday, expected_str) in cases {
-      let string = to_string(&weekday).unwrap();
-      assert_eq!(string, expected_str);
-    }
+    ensure_eq(
+      actual,
+      [Some(Weekday::Mon), Some(Weekday::Sun), None, None, None, None],
+      "Monday-based weekday ordinal",
+    )
+    .map(drop)
+    .map_err(Box::new)
   }
 
   #[test]
-  #[cfg(feature = "serde")]
-  fn test_serde_deserialize() {
-    use Weekday::*;
-    use serde_json::from_str;
-
-    let cases: Vec<(&str, Weekday)> = vec![
-      ("\"mon\"", Mon),
-      ("\"MONDAY\"", Mon),
-      ("\"MonDay\"", Mon),
-      ("\"mOn\"", Mon),
-      ("\"tue\"", Tue),
-      ("\"tuesday\"", Tue),
-      ("\"wed\"", Wed),
-      ("\"wednesday\"", Wed),
-      ("\"thu\"", Thu),
-      ("\"thursday\"", Thu),
-      ("\"fri\"", Fri),
-      ("\"friday\"", Fri),
-      ("\"sat\"", Sat),
-      ("\"saturday\"", Sat),
-      ("\"sun\"", Sun),
-      ("\"sunday\"", Sun),
+  fn test_formatting_alignment() -> crate::ComparisonTest<[String; 3], [&'static str; 3]> {
+    let actual = [
+      format!("{:x>7}", Weekday::Mon),
+      format!("{:^7}", Weekday::Mon),
+      format!("{:Z<7}", Weekday::Mon),
     ];
-
-    for (str, expected_weekday) in cases {
-      let weekday = from_str::<Weekday>(str).unwrap();
-      assert_eq!(weekday, expected_weekday);
-    }
-
-    let errors: Vec<&str> = vec!["\"not a weekday\"", "\"monDAYs\"", "\"mond\"", "mon", "\"thur\"", "\"thurs\""];
-
-    for str in errors {
-      from_str::<Weekday>(str).unwrap_err();
-    }
+    ensure_eq(actual, ["xxxxMon", "  Mon  ", "MonZZZZ"], "weekday fill and alignment")
+      .map(drop)
+      .map_err(Box::new)
   }
 
+  /// JSON spelling and alternate-name parsing for `Weekday`.
+  #[cfg(feature = "serde")]
+  mod serde_tests {
+    use super::WEEK;
+    use super::Weekday;
+    use crate::serde::CalendarDecodingFailure;
+    use crate::serde::CalendarEncodingFailure;
+    use crate::serde::check_calendar_encoding;
+    use crate::serde::check_calendar_name_aliases;
+
+    #[test]
+    fn test_serde_serialize() -> Result<(), CalendarEncodingFailure<Weekday>> {
+      check_calendar_encoding(WEEK.into_iter().zip([
+        r#""Mon""#, r#""Tue""#, r#""Wed""#, r#""Thu""#, r#""Fri""#, r#""Sat""#, r#""Sun""#,
+      ]))
+      .map(drop)
+    }
+
+    #[test]
+    fn test_serde_deserialize() -> Result<(), CalendarDecodingFailure<Weekday>> {
+      use Weekday::*;
+
+      check_calendar_name_aliases(
+        &[
+          (Mon, &[r#""mon""#, r#""MONDAY""#, r#""MonDay""#, r#""mOn""#]),
+          (Tue, &[r#""tue""#, r#""tuesday""#]),
+          (Wed, &[r#""wed""#, r#""wednesday""#]),
+          (Thu, &[r#""thu""#, r#""thursday""#]),
+          (Fri, &[r#""fri""#, r#""friday""#]),
+          (Sat, &[r#""sat""#, r#""saturday""#]),
+          (Sun, &[r#""sun""#, r#""sunday""#]),
+        ],
+        [r#""not a weekday""#, r#""monDAYs""#, r#""mond""#, r#""thur""#, r#""thurs""#],
+        "mon",
+      )
+      .map(drop)
+    }
+  }
   #[test]
   #[cfg(feature = "rkyv-validation")]
-  fn test_rkyv_validation() {
-    let mon = Weekday::Mon;
-    assert_eq!(crate::rkyv_test::roundtrip(&mon).unwrap(), mon);
+  fn test_rkyv_validation() -> Result<(), ArchiveFailure<Weekday, 1>> {
+    check_archives([Weekday::Mon], PartialEq::eq).map(drop)
   }
 }
