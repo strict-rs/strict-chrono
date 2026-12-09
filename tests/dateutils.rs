@@ -5,8 +5,6 @@
 mod tests {
   use std::io;
   use std::path::Path;
-  use std::process::Command;
-  use std::process::Output;
   use std::thread;
 
   use chrono::DateTime;
@@ -20,16 +18,26 @@ mod tests {
   use chrono::TimeDelta;
   use chrono::TimeZone as _;
   use chrono::Timelike as _;
+  use strict_standard::EnvironmentChange;
+  use strict_standard::InputPolicy;
+  use strict_standard::ProcessOutput;
+  use strict_standard::ProcessRequest;
   use strict_test_support::PredicateFailure;
+  use strict_test_support::TestFailure;
+  use strict_test_support::capture;
   use strict_test_support::ensure_that;
 
+  /// Locations of GNU `date` in the order they are tried.
+  ///
   /// GNU date lives outside the system utilities directory on AIX.
   #[cfg(target_os = "aix")]
-  const DATE_PATH: &str = "/opt/freeware/bin/date";
-  /// The oracle requires GNU `date` and its `-d` and `--version` options. Systems that only
-  /// provide a different command, such as macOS's `/bin/date`, can skip this comparison.
+  const DATE_PATHS: [&str; 1] = ["/opt/freeware/bin/date"];
+  /// Locations of GNU `date` in the order they are tried.
+  ///
+  /// The oracle requires GNU `date` and its `-d` and `--version` options. Ubuntu installs it as
+  /// `gnudate` when uutils provides `date`. Systems without either path skip this comparison.
   #[cfg(not(target_os = "aix"))]
-  const DATE_PATH: &str = "/usr/bin/date";
+  const DATE_PATHS: [&str; 2] = ["/usr/bin/gnudate", "/usr/bin/date"];
 
   /// Offset and calendar spelling returned by GNU date for a local datetime.
   const LOCAL_DISPLAY: &str = "%Y-%m-%d %H:%M:%S %:z";
@@ -42,6 +50,17 @@ mod tests {
   #[cfg(target_os = "linux")]
   const FORMAT_FIELDS: &str = "d%d D%D F%F H%H I%I j%j k%k l%l m%m M%M q%q S%S T%T u%u U%U w%w W%W X%X y%y Y%Y z%:z";
 
+  /// Run the oracle in the C locale without inherited input.
+  fn capture_date(program: &str, arguments: &[&str]) -> Result<ProcessOutput, TestFailure> {
+    let mut request = ProcessRequest::new(program, arguments.iter().copied());
+    request.stdin = InputPolicy::Closed;
+    request.environment = Vec::from(["LANG", "LC_ALL"].map(|name| EnvironmentChange::Set {
+      name:  name.into(),
+      value: "C".into(),
+    }));
+    capture(&request)
+  }
+
   /// One input and the independent results from Chrono and the executable.
   #[derive(Debug)]
   struct DateReading {
@@ -49,13 +68,13 @@ mod tests {
     wall:    NaiveDateTime,
     /// Every candidate produced by the operating system timezone.
     mapping: MappedLocalTime<DateTime<Local>>,
-    /// Process status, raw output streams, or the launch/read failure.
-    output:  io::Result<Output>,
+    /// Process status, raw output streams, or the complete capture failure.
+    output:  Result<ProcessOutput, TestFailure>,
   }
 
   impl DateReading {
     /// Pass numerical fields independently of the formatter under test.
-    fn observe(wall: NaiveDateTime, specification: &str) -> Self {
+    fn observe(program: &str, wall: NaiveDateTime, specification: &str) -> Self {
       let argument = format!(
         "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
         wall.year(),
@@ -65,13 +84,7 @@ mod tests {
         wall.minute(),
         wall.second()
       );
-      let output = Command::new(DATE_PATH)
-        .env("LANG", "C")
-        .env("LC_ALL", "C")
-        .arg("-d")
-        .arg(argument)
-        .arg(format!("+{specification}"))
-        .output();
+      let output = capture_date(program, &["-d", &argument, &format!("+{specification}")]);
       Self {
         wall,
         mapping: Local.resolve_local_datetime(wall),
@@ -98,39 +111,50 @@ mod tests {
   /// Opening the oracle or validating the installed command can fail before sampling begins.
   #[derive(Debug, thiserror::Error)]
   enum OracleError {
-    /// Filesystem or process failure.
+    /// The filesystem could not report whether a command is installed.
     #[error(transparent)]
     Io(#[from] io::Error),
-    /// The executable did not identify itself successfully.
+    /// The version request could not be run or observed.
     #[error(transparent)]
-    Version(#[from] PredicateFailure<Output>),
+    Capture(#[from] TestFailure),
+    /// The executable did not identify itself as GNU date.
+    ///
+    /// The box holds the complete version response, which is larger than every other variant.
+    #[error(transparent)]
+    Version(#[from] Box<PredicateFailure<ProcessOutput>>),
   }
 
   /// An absent executable skips the suite. A completed run retains the version response and its
   /// samples.
-  type OracleRun<Samples> = Result<Option<(Output, Samples)>, OracleError>;
+  type OracleRun<Samples> = Result<Option<(ProcessOutput, Samples)>, OracleError>;
 
   /// A failed oracle check retains the version response and every result it could observe.
-  type OracleFailure<Samples> = PredicateFailure<OracleRun<Samples>>;
+  ///
+  /// The box keeps the complete run out of the result that a passing comparison returns.
+  type OracleFailure<Samples> = Box<PredicateFailure<OracleRun<Samples>>>;
 
   /// Terminal result of comparing one batch with GNU date.
   type OracleTest<Samples> = Result<(), OracleFailure<Samples>>;
 
-  /// Execute both suites under the same availability and exit-status contract.
+  /// Execute both suites under the same availability and identity contract.
   fn compare_with_date<Samples>(
-    run: impl FnOnce() -> Samples,
+    run: impl FnOnce(&'static str) -> Samples,
     check: impl FnOnce(&Samples) -> bool,
   ) -> Result<OracleRun<Samples>, OracleFailure<Samples>> {
     let observations = (|| {
-      if !Path::new(DATE_PATH).try_exists()? {
+      let installed = DATE_PATHS
+        .into_iter()
+        .find_map(|path| Path::new(path).try_exists().map(|present| present.then_some(path)).transpose());
+      let Some(program) = installed.transpose()? else {
         return Ok(None);
-      }
+      };
       let version = ensure_that(
-        Command::new(DATE_PATH).arg("--version").output()?,
-        "date --version succeeds",
-        |output| output.status.success(),
-      )?;
-      Ok(Some((version, run())))
+        capture_date(program, &["--version"])?,
+        "date --version identifies GNU coreutils",
+        |output| output.status.success() && String::from_utf8_lossy(&output.stdout).contains("GNU coreutils"),
+      )
+      .map_err(Box::new)?;
+      Ok(Some((version, run(program))))
     })();
     ensure_that(
       observations,
@@ -141,6 +165,7 @@ mod tests {
           .is_ok_and(|available| available.as_ref().is_none_or(|completed| check(&completed.1)))
       },
     )
+    .map_err(Box::new)
   }
 
   /// Sample each hour through the following January 1, including the last reading.
@@ -148,14 +173,14 @@ mod tests {
     clippy::single_call_fn,
     reason = "keeps the inclusive hourly sampling and calendar bounds separate from thread launch and join"
   )]
-  fn sample_year(year: i32) -> Option<Vec<DateReading>> {
+  fn sample_year(program: &str, year: i32) -> Option<Vec<DateReading>> {
     let january = |january_year| NaiveDate::from_ymd_opt(january_year, 1, 1)?.and_hms_opt(0, 5, 1);
     let mut wall = january(year)?;
     let last = january(year.checked_add(1)?)?;
     let step = TimeDelta::try_hours(1)?;
     let mut samples = Vec::new();
     while wall <= last {
-      samples.push(DateReading::observe(wall, LOCAL_DISPLAY));
+      samples.push(DateReading::observe(program, wall, LOCAL_DISPLAY));
       wall = wall.checked_add_signed(step)?;
     }
     Some(samples)
@@ -167,8 +192,8 @@ mod tests {
   #[test]
   fn try_verify_against_date_command() -> OracleTest<Vec<SampledYear>> {
     let years = [1975, 1976, 1977, 2020, 2021, 2022, 2073, 2074, 2075, 2076, 2077];
-    compare_with_date(|| {
-      let workers = years.map(|year| thread::Builder::new().name(year.to_string()).spawn(move || sample_year(year)));
+    compare_with_date(|program| {
+      let workers = years.map(|year| thread::Builder::new().name(year.to_string()).spawn(move || sample_year(program, year)));
       workers.into_iter().map(|launch| launch.map(thread::JoinHandle::join)).collect()
     }, |results: &Vec<SampledYear>| results.iter().all(|worker| {
       matches!(*worker, Ok(Ok(Some(ref samples))) if !samples.is_empty() && samples.iter().all(|sample| sample.agrees(|instant| format!("{instant}\n"))))
@@ -179,11 +204,11 @@ mod tests {
   #[test]
   fn try_verify_against_date_command_format() -> OracleTest<Option<Vec<DateReading>>> {
     compare_with_date(
-      || {
+      |program| {
         let mut wall = NaiveDate::from_ymd_opt(1970, 1, 1)?.and_hms_opt(12, 11, 13)?;
         let mut samples = Vec::new();
         while wall.year() < 2008 {
-          samples.push(DateReading::observe(wall, FORMAT_FIELDS));
+          samples.push(DateReading::observe(program, wall, FORMAT_FIELDS));
           wall = wall.checked_add_days(Days::new(55))?;
         }
         Some(samples)

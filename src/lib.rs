@@ -929,13 +929,23 @@ use std::rc::Rc;
 #[cfg(all(test, feature = "serde"))]
 use ::serde::de::DeserializeOwned;
 #[cfg(all(test, feature = "serde"))]
+use bincode::config::standard;
+#[cfg(all(test, feature = "serde"))]
 use bincode::error::DecodeError;
 #[cfg(all(test, feature = "serde"))]
 use bincode::error::EncodeError;
+#[cfg(all(test, feature = "serde"))]
+use bincode::serde::decode_from_slice;
+#[cfg(all(test, feature = "serde"))]
+use bincode::serde::encode_to_vec;
+
+/// A decoded reading and the number of encoded bytes it consumed.
+#[cfg(all(test, feature = "serde"))]
+type DecodedBinary<Reading> = Result<(Reading, usize), DecodeError>;
 
 /// A binary sample, its encoded bytes and its native encoding and decoding results.
 #[cfg(all(test, feature = "serde"))]
-type BinaryReading<Reading> = Option<(Reading, Result<(Vec<u8>, Result<Reading, DecodeError>), EncodeError>)>;
+type BinaryReading<Reading> = Option<(Reading, Result<(Vec<u8>, DecodedBinary<Reading>), EncodeError>)>;
 
 /// Exercise a serde implementation with a non-self-describing binary format.
 #[cfg(all(test, feature = "serde"))]
@@ -944,21 +954,23 @@ fn check_binary<Reading: ::serde::Serialize + DeserializeOwned>(
   equivalent: impl FnOnce(&Reading, &Reading) -> bool,
 ) -> CheckedSample<BinaryReading<Reading>> {
   let round_trip = sample.map(|original| {
-    let encoded = bincode::serialize(&original).map(|bytes| {
-      let decoded = bincode::deserialize(&bytes);
+    let encoded = encode_to_vec(&original, standard()).map(|bytes| {
+      let decoded = decode_from_slice(&bytes, standard());
       (bytes, decoded)
     });
     (original, encoded)
   });
   strict_test_support::ensure_that(
     round_trip,
-    "binary encoding and decoding preserve the calendar reading",
+    "binary decoding consumes every encoded byte and preserves the calendar reading",
     |observation: &BinaryReading<Reading>| {
       observation.as_ref().is_some_and(|reading| {
-        reading
-          .1
-          .as_ref()
-          .is_ok_and(|archive| archive.1.as_ref().is_ok_and(|actual| equivalent(&reading.0, actual)))
+        reading.1.as_ref().is_ok_and(|archive| {
+          archive
+            .1
+            .as_ref()
+            .is_ok_and(|decoded| decoded.1 == archive.0.len() && equivalent(&reading.0, &decoded.0))
+        })
       })
     },
   )
