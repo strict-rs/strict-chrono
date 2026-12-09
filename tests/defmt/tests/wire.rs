@@ -3,23 +3,29 @@
 use std::error::Error;
 use std::fs;
 use std::io;
-use std::process::Command;
-use std::process::Output;
 
 use defmt_decoder::DecodeError;
 use defmt_decoder::Table;
+use strict_standard::InputPolicy;
+use strict_standard::ProcessOutput;
+use strict_standard::ProcessRequest;
 use strict_test_support::PredicateFailure;
+use strict_test_support::TestFailure;
+use strict_test_support::capture;
 use strict_test_support::ensure_that;
 
 /// All expected frames and the decoder's next observation after the expected end.
-type Transcript = (Output, [Result<String, DecodeError>; 8], Result<String, DecodeError>);
+type Transcript = (ProcessOutput, [Result<String, DecodeError>; 8], Result<String, DecodeError>);
 
 /// Host setup, ELF table, or wire-output contract failure.
 #[derive(Debug, thiserror::Error)]
 enum WireFailure {
-  /// Could not read or launch the ELF fixture.
-  #[error("access the defmt fixture executable: {0}")]
+  /// Could not read the ELF fixture.
+  #[error("read the defmt fixture executable: {0}")]
   Executable(#[from] io::Error),
+  /// Could not run or observe the ELF fixture.
+  #[error(transparent)]
+  Capture(#[from] TestFailure),
   /// The decoder rejected the executable's table.
   #[error("read the fixture's defmt table: {0}")]
   Table(#[source] Box<dyn Error + Send + Sync>),
@@ -37,7 +43,9 @@ fn decodes_chronos_payloads_and_static_tags() -> Result<(), WireFailure> {
   let table = Table::parse(&fs::read(fixture)?)
     .map_err(|decoder_error| WireFailure::Table(decoder_error.into_boxed_dyn_error()))?
     .ok_or(WireFailure::MissingTable)?;
-  let output = Command::new(fixture).output()?;
+  let mut request = ProcessRequest::new(fixture, [""; 0]);
+  request.stdin = InputPolicy::Closed;
+  let output = capture(&request)?;
   let mut decoder = table.new_stream_decoder();
   decoder.received(&output.stdout);
   let mut message = || decoder.decode().map(|frame| frame.display_message().to_string());

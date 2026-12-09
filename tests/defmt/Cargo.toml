@@ -20,5 +20,6 @@ defmt-stdout = "0.1.4"
 
 [dev-dependencies]
 defmt-decoder = "=1.2.0"
-strict-test-support = { git = "https://github.com/earthlings-dev/strict-test-support-rs.git", branch = "main", default-features = false }
-thiserror = "2"
+strict-standard = { version = "0.1.0", git = "https://github.com/earthlings-dev/strict-standard-rs.git", branch = "main" }
+strict-test-support = { version = "0.1.1", git = "https://github.com/earthlings-dev/strict-test-support-rs.git", branch = "main", default-features = false, features = ["standard"] }
+thiserror = { version = "2.1.0", git = "https://github.com/strict-rs/strict-thiserror.git", branch = "strict" }

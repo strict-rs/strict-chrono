@@ -24,7 +24,3 @@ workspace = true
 
 [dependencies]
 template-stask.workspace = true
-
-[dev-dependencies]
-template-core.workspace = true
-strict-test-support = { workspace = true, default-features = true }

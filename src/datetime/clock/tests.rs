@@ -17,15 +17,16 @@ use crate::Utc;
 /// Test the Unix timezone lookup with a per-process `TZ` setting.
 #[cfg(all(unix, feature = "clock"))]
 mod local_zone {
-  use std::env;
   use std::fs;
-  use std::process::Command;
-  use std::process::Output;
   use std::time::UNIX_EPOCH;
 
+  use strict_standard::EnvironmentChange;
+  use strict_standard::InputPolicy;
+  use strict_test_support::CapturedBinary;
   use strict_test_support::PredicateFailure;
   use strict_test_support::TempDir;
   use strict_test_support::TestFailure;
+  use strict_test_support::capture_ignored_test_with;
   use strict_test_support::ensure_that;
 
   use crate::DateTime;
@@ -41,7 +42,8 @@ mod local_zone {
   const CHILD: &str = "datetime::clock::tests::local_zone::unrepresentable_offset_child";
 
   #[test]
-  fn native_clock_retains_the_sample_when_the_local_offset_cannot_be_represented() -> crate::PredicateTest<Result<Output, TestFailure>> {
+  fn native_clock_retains_the_sample_when_the_local_offset_cannot_be_represented()
+  -> crate::PredicateTest<Result<CapturedBinary, TestFailure>> {
     let captured = (|| {
       let directory = TempDir::new("chrono-local-clock")?;
       let zone = directory.child("fixed-offset.tzif");
@@ -55,23 +57,18 @@ mod local_zone {
         context: "write a fixed-offset TZif outside the Chrono offset range",
         source,
       })?;
-      let executable = env::current_exe().map_err(|source| TestFailure::Io {
-        context: "locate the native clock test executable",
-        source,
-      })?;
-      Command::new(executable)
-        .args([CHILD, "--exact", "--ignored"])
-        .env("TZ", zone)
-        .output()
-        .map_err(|source| TestFailure::Io {
-          context: "run the native clock test with isolated timezone rules",
-          source,
-        })
+      capture_ignored_test_with(CHILD, |request| {
+        request.stdin = InputPolicy::Closed;
+        request.environment.push(EnvironmentChange::Set {
+          name:  "TZ".into(),
+          value: zone.into(),
+        });
+      })
     })();
     ensure_that(captured, "the child executed the local conversion assertion", |observation| {
-      observation
-        .as_ref()
-        .is_ok_and(|output| output.status.success() && String::from_utf8_lossy(&output.stdout).contains(&format!("test {CHILD} ... ok")))
+      observation.as_ref().is_ok_and(|binary| {
+        binary.output.status.success() && String::from_utf8_lossy(&binary.output.stdout).contains(&format!("test {CHILD} ... ok"))
+      })
     })
     .map(drop)
     .map_err(Box::new)
