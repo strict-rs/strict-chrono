@@ -1,5 +1,6 @@
 [package]
 name = "chrono"
+publish = ["strict"]
 version = { workspace = true }
 description = "Date and time library for Rust"
 documentation = "https://docs.rs/chrono/"
@@ -92,7 +93,7 @@ features = ["serde"]
 # ─────────────────────────────────────────────────────────────────────────────
 
 [workspace]
-members  = ["./","stask"]
+members  = ["./"]
 exclude  = ["bench", "fuzz", "ci/core-test", "tests/defmt"]
 resolver = "3"
 
@@ -113,13 +114,11 @@ license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
 rkyv = { version = "0.8.18", default-features = false }
-thiserror = { version = "2.1.0", branch = "strict", git = "https://github.com/strict-rs/strict-thiserror.git"}
-template-core = { version = "0.5.0", git = "https://github.com/earthlings-dev/template-rs.git", branch = "main"}
-template-stask = { version = "0.5.1", git = "https://github.com/earthlings-dev/template-rs.git", branch = "main"}
-strict-test-support = { version = "0.1.1", git = "https://github.com/earthlings-dev/strict-test-support-rs.git", branch = "main", default-features = false }
-strict-standard = { version = "0.1.0", git = "https://github.com/earthlings-dev/strict-standard-rs.git", branch = "main" }
-strict-system-clock = { version = "0.1.0", git = "https://github.com/earthlings-dev/strict-standard-rs.git", branch = "main" }
-strict-windows = { version = "0.1.0", git = "https://github.com/earthlings-dev/strict-standard-rs.git", branch = "main" }
+thiserror = { version = "2.1.0", registry = "strict" }
+strict-test-support = { version = "0.2.0", default-features = false, registry = "strict" }
+strict-standard = { version = "0.2.0", registry = "strict" }
+strict-system-clock = { version = "0.2.0", registry = "strict" }
+strict-windows = { version = "0.2.0", registry = "strict" }
 num-traits = { version = "0.2", default-features = false }
 serde = { version = "1.0.230", default-features = false }
 pure-rust-locales = { version = "0.8.2" }
@@ -127,26 +126,20 @@ arbitrary = { version = "1.5.0", features = ["derive"] }
 defmt = { version = "1.2.0" }
 serde_json = { version = "1" }
 serde_derive = { version = "1", default-features = false }
-bincode = { version = "4.0.0", git = "https://github.com/strict-rs/strict-bincode", branch = "strict" }
-wasm-bindgen = { version = "0.2.130"}
-js-sys = { version = "0.3.107"}
-wasm-bindgen-test = { version = "0.3.80"}
+bincode = { version = "4.0.0", registry = "strict" }
+wasm-bindgen = { version = "0.2.131", registry = "strict" }
+js-sys = { version = "0.3.108", registry = "strict" }
+wasm-bindgen-test = { version = "0.3.81", registry = "strict" }
 iana-time-zone = { version = "0.1.65", features = ["fallback"] }
 
 [patch.crates-io]
-chrono = { path = "." }
-js-sys = { git = "https://github.com/strict-rs/wasm-bindgen.git", branch = "bun" , version = "0.3.107" }
-wasm-bindgen = { git = "https://github.com/strict-rs/wasm-bindgen.git", branch = "bun" , version = "0.2.130" }
-thiserror = { git = "https://github.com/strict-rs/strict-thiserror.git", branch = "strict" , version = "2.1.0" }
-thiserror-impl = { git = "https://github.com/strict-rs/strict-thiserror.git", branch = "strict" , version = "2.1.0" }
-wasm-bindgen-test = { version = "0.3.80", git = "https://github.com/strict-rs/wasm-bindgen.git", branch = "bun" }
-proc-macro2 = { version = "1.0.107", git = "https://github.com/strict-rs/strict-proc-macro.git", branch = "upgrade" }
-
-[patch."https://github.com/strict-rs/strict-chrono.git"]
-chrono = { path = "." }
-
-[patch."https://github.com/strict-rs/strict-chrono"]
-chrono = { path = "." }
+proc-macro2 = { version = "=1.0.108", registry = "strict" }
+quote = { version = "=1.0.48", registry = "strict" }
+syn = { version = "=3.0.11", registry = "strict" }
+thiserror = { version = "=2.1.0", registry = "strict" }
+js-sys = { version = "=0.3.108", registry = "strict" }
+wasm-bindgen = { version = "=0.2.131", registry = "strict" }
+"wasm-bindgen-futures" = { version = "=0.4.81", registry = "strict" }
 
 
 # ═════════════════════════════════════════════════════════════════════════════
