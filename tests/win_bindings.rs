@@ -1,4 +1,5 @@
 use std::fs;
+use std::process::Command;
 
 use windows_bindgen::bindgen;
 
@@ -9,7 +10,6 @@ fn gen_bindings() {
   bindgen([
     "--out",
     BINDINGS,
-    "--flat",
     "--sys",
     "--filter",
     "GetTimeZoneInformationForYear",
@@ -17,6 +17,14 @@ fn gen_bindings() {
     "SystemTimeToTzSpecificLocalTime",
     "TzSpecificLocalTimeToSystemTime",
   ]);
+
+  // The generator runs the active rustfmt. Apply the workspace's nightly field alignment on every
+  // test toolchain.
+  let status = Command::new("rustup")
+    .args(["run", "nightly", "rustfmt", "--edition", "2024", BINDINGS])
+    .status()
+    .expect("run the workspace formatter on the Windows bindings");
+  assert!(status.success(), "formatting generated Windows bindings failed: {status}");
 
   // Check the output is the same as before.
   // Depending on the git configuration the file may have been checked out with `\r\n` newlines or

@@ -26,11 +26,8 @@ Optional features:
 The `rkyv-16`, `rkyv-32`, and `rkyv-64` selectors are mutually exclusive with one another. Each
 selector implies the base `rkyv` integration, as does `rkyv-validation`.
 
-`rkyv` `0.8` archives are not compatible with `rkyv` `0.7` archives. This workspace includes
-[`chrono-rkyv-migrate`](./chrono-rkyv-migrate), an unpublished companion library and CLI that
-checked-decodes the frozen `0.7` chrono layouts and emits canonical little-endian `0.8` archives.
-Choose the legacy pointer width and endianness at compile time; application containers and custom
-timezone schemas provide their own decoder through the companion's `LegacyDecode` extension trait.
+`rkyv` `0.8` archives are incompatible with `0.7` archives. The independent [`chrono-rkyv-migrate` workspace](https://github.com/strict-rs/strict-chrono/tree/upgrade/chrono-rkyv-migrate) provides an unpublished library and CLI that validate frozen `0.7` Chrono layouts and emit canonical little-endian `0.8` archives. Select the legacy pointer width and byte order at compile time. Application containers and custom timezone schemas can supply their own decoder through `LegacyDecode`.
+
 See the [rkyv `0.8.0` release notes] for the upstream format boundary.
 
 [serde]: https://github.com/serde-rs/serde

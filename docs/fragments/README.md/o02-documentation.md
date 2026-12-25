@@ -1,3 +1,3 @@
 ## Documentation
 
-See [docs.rs](https://docs.rs/chrono/latest/chrono/) for the API reference.
+Run `cargo doc --no-deps --open` to read the API reference for this checkout. The [upstream documentation](https://docs.rs/chrono/latest/chrono/) describes the crates.io release.

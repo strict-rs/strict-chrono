@@ -2,7 +2,7 @@
 name = "benches"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.97"
+rust-version = "1.100"
 publish = false
 
 # Even as a `dev-dependency` Criterion and its dependencies can affect the MSRV of chrono.
@@ -11,9 +11,6 @@ publish = false
 
 [features]
 unstable-locales = ["chrono/unstable-locales"]
-
-[dependencies]
-chrono = { path = "..", features = ["__internal_bench", "serde"] }
 
 [[bench]]
 name = "chrono"
@@ -24,5 +21,18 @@ name = "serde"
 harness = false
 
 [dev-dependencies]
+chrono = { path = "..", features = ["__internal_bench", "serde"] }
 criterion = "0.8.2"
 serde_json = "1"
+
+[workspace]
+resolver = "3"
+
+[patch.crates-io]
+chrono = { path = ".." }
+js-sys = { version = "0.3.109", registry = "cargo-upgrade" }
+proc-macro2 = { version = "1.0.111", registry = "cargo-upgrade" }
+quote = { version = "1.0.50", registry = "cargo-upgrade" }
+syn = { version = "3.0.13", registry = "cargo-upgrade" }
+wasm-bindgen = { version = "0.2.132", registry = "cargo-upgrade" }
+web-sys = { version = "0.3.109", registry = "cargo-upgrade" }

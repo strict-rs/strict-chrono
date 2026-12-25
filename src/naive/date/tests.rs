@@ -250,6 +250,8 @@ fn test_date_from_isoywd() {
   assert_eq!(from_isoywd(2018, 52, Weekday::Mon), Some(ymd(2018, 12, 24)));
   assert_eq!(from_isoywd(2018, 52, Weekday::Sun), Some(ymd(2018, 12, 30)));
   assert_eq!(from_isoywd(2018, 53, Weekday::Mon), None);
+  assert_eq!(from_isoywd(i32::MIN, 1, Weekday::Mon), None);
+  assert_eq!(from_isoywd(i32::MAX, 1, Weekday::Mon), None);
 }
 
 #[test]
@@ -753,11 +755,11 @@ fn test_date_parse_from_str() {
 fn test_day_iterator_limit() {
   assert_eq!(NaiveDate::from_ymd_opt(MAX_YEAR, 12, 29).unwrap().iter_days().take(4).count(), 2);
   assert_eq!(
-    NaiveDate::from_ymd_opt(MIN_YEAR, 1, 3)
+    NaiveDate::from_ymd_opt(MAX_YEAR, 12, 29)
       .unwrap()
       .iter_days()
-      .rev()
       .take(4)
+      .rev()
       .count(),
     2
   );
@@ -767,14 +769,52 @@ fn test_day_iterator_limit() {
 fn test_week_iterator_limit() {
   assert_eq!(NaiveDate::from_ymd_opt(MAX_YEAR, 12, 12).unwrap().iter_weeks().take(4).count(), 2);
   assert_eq!(
-    NaiveDate::from_ymd_opt(MIN_YEAR, 1, 15)
+    NaiveDate::from_ymd_opt(MAX_YEAR, 12, 12)
       .unwrap()
       .iter_weeks()
-      .rev()
       .take(4)
+      .rev()
       .count(),
     2
   );
+}
+
+#[test]
+fn test_iterator_reverse_matches_forward() {
+  let start = NaiveDate::from_ymd_opt(2025, 10, 10).unwrap();
+  let mut days_forward: Vec<_> = start.iter_days().take(10).collect();
+  let days_reversed: Vec<_> = start.iter_days().take(10).rev().collect();
+  days_forward.reverse();
+  assert_eq!(days_reversed, days_forward);
+
+  let mut weeks_forward: Vec<_> = start.iter_weeks().take(10).collect();
+  let weeks_reversed: Vec<_> = start.iter_weeks().take(10).rev().collect();
+  weeks_forward.reverse();
+  assert_eq!(weeks_reversed, weeks_forward);
+}
+
+#[test]
+fn test_iterator_shared_remaining_range() {
+  fn exercise(mut dates: impl DoubleEndedIterator<Item = NaiveDate> + ExactSizeIterator, expected: [NaiveDate; 3]) {
+    assert_eq!(dates.len(), 3);
+    assert_eq!(dates.next_back(), Some(expected[2]));
+    assert_eq!(dates.len(), 2);
+    assert_eq!(dates.next(), Some(expected[0]));
+    assert_eq!(dates.len(), 1);
+    assert_eq!(dates.nth_back(0), Some(expected[1]));
+    assert_eq!(dates.len(), 0);
+    assert_eq!(dates.next(), None);
+    assert_eq!(dates.next_back(), None);
+  }
+  let day = |d| NaiveDate::from_ymd_opt(MAX_YEAR, 12, d).unwrap();
+  exercise(day(28).iter_days(), [day(28), day(29), day(30)]);
+  exercise(day(8).iter_weeks(), [day(8), day(15), day(22)]);
+  let mut weeks = day(8).iter_weeks();
+  assert_eq!(weeks.nth_back(usize::MAX), None);
+  assert_eq!(weeks.next(), None);
+  let mut days = day(28).iter_days();
+  assert_eq!(days.nth_back(3), None);
+  assert_eq!(days.next_back(), None);
 }
 
 #[test]

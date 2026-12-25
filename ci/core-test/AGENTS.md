@@ -2,7 +2,7 @@
 
 # ci/core-test — `#![no_std]` compile-smoke crate
 
-`core-test` (edition 2018) is a tiny standalone crate whose only job is to fail the build if chrono ever accidentally pulls in `std` on a `no_std` target. It path-depends on `chrono` with `default-features = false, features = ["serde"]`, and exposes an `alloc` feature that forwards to `chrono/alloc`.
+`core-test` (edition 2024) is a tiny standalone crate whose only job is to fail the build if chrono ever accidentally pulls in `std` on a `no_std` target. It path-depends on `chrono` with `default-features = false, features = ["serde"]`, and exposes an `alloc` feature that forwards to `chrono/alloc`.
 
 `src/lib.rs` is `#![no_std]` and holds a single `create_time()` that builds `Utc.with_ymd_and_hms(2019, 1, 1, 0, 0, 0)` — enough to link the default + `serde` (+ optional `alloc`) surface without `std`. It asserts nothing; success *is* the crate compiling against `core`.
 

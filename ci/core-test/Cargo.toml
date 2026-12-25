@@ -6,10 +6,19 @@ authors = [
   "Brandon W Maister <quodlibetor@gmail.com>",
 ]
 edition = "2024"
-rust-version = "1.97"
+rust-version = "1.100"
+publish = false
 
 [dependencies]
 chrono = { path = "../..", default-features = false, features = ["serde"] }
 
 [features]
 alloc = ["chrono/alloc"]
+
+[workspace]
+resolver = "3"
+
+[patch.crates-io]
+proc-macro2 = { version = "1.0.111", registry = "cargo-upgrade" }
+quote = { version = "1.0.50", registry = "cargo-upgrade" }
+syn = { version = "3.0.13", registry = "cargo-upgrade" }

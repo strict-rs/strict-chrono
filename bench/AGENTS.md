@@ -2,7 +2,7 @@
 
 # bench — Criterion benchmarks (standalone `benches` crate)
 
-This is its own package (`name = "benches"`, edition 2021, `publish = false`), **not** a member of the chrono crate — the repo root declares no `[workspace]`, so `benches` path-depends on `..` and stands alone. The split is deliberate: keeping Criterion and its dependency tree out of chrono's own dev-dependencies stops them from raising chrono's MSRV (chrono#1104). `src/lib.rs` is an empty placeholder that exists only to make the crate valid; the real content is the two `harness = false` Criterion targets under `benches/`.
+The unpublished `benches` package uses the `2024` edition and depends on `chrono` through `..`. The root workspace excludes this package to keep Criterion's dependencies in the benchmark build. Both Criterion targets under `benches/` use `harness = false`.
 
 ## What the targets need
 
@@ -21,4 +21,4 @@ This is its own package (`name = "benches"`, edition 2021, `publish = false`), *
 
 Run from this directory: `cargo bench` (add `--features unstable-locales` for the localized group). There is no `just` recipe for benchmarks.
 
-Library layer — kept mergeable with upstream `chronotope/chrono`. These files use `unwrap()`, `assert_eq!`, and `criterion::black_box` by design; do not restyle them to strict test/lint conventions.
+Library layer — kept mergeable with upstream `chronotope/chrono`. These files use `unwrap()`, `assert_eq!`, and `std::hint::black_box` by design; do not restyle them to strict test/lint conventions.

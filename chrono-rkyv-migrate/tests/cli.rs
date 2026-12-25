@@ -1,16 +1,6 @@
-//! CLI behavior when no legacy archive representation is compiled.
+//! Command-line exits and filesystem effects with and without a legacy format.
 
-#![cfg(all(
-  feature = "cli",
-  not(any(
-    feature = "legacy-16-le",
-    feature = "legacy-16-be",
-    feature = "legacy-32-le",
-    feature = "legacy-32-be",
-    feature = "legacy-64-le",
-    feature = "legacy-64-be",
-  ))
-))]
+#![cfg(feature = "cli")]
 
 use std::fs;
 use std::process::Command;
@@ -34,6 +24,55 @@ enum CliTestFailure {
   Io(#[from] std::io::Error),
 }
 
+#[cfg(any(
+  feature = "legacy-16-le",
+  feature = "legacy-16-be",
+  feature = "legacy-32-le",
+  feature = "legacy-32-be",
+  feature = "legacy-64-le",
+  feature = "legacy-64-be",
+))]
+#[test]
+fn parser_exits_before_migration_for_help_and_incomplete_requests() -> Result<(), CliTestFailure> {
+  let directory = TempDir::new("chrono-rkyv-migrate-parser")?;
+  let input = directory.path().join("input.bin");
+  fs::write(&input, b"original archive")?;
+  let help = Command::new(env!("CARGO_BIN_EXE_chrono-rkyv-migrate"))
+    .current_dir(directory.path())
+    .args(["migrate", "--help"])
+    .output()?;
+  ensure(help.status.success(), "help must exit successfully")?;
+  ensure(help.stderr.is_empty(), "help must use standard output")?;
+  ensure(
+    String::from_utf8_lossy(&help.stdout).contains("--input"),
+    "help must describe the input option",
+  )?;
+  let invalid = Command::new(env!("CARGO_BIN_EXE_chrono-rkyv-migrate"))
+    .current_dir(directory.path())
+    .args(["migrate", "--input", "input.bin", "--in-place"])
+    .output()?;
+  ensure(invalid.status.code() == Some(1), "missing required options must fail")?;
+  ensure(invalid.stdout.is_empty(), "invalid input must produce no payload")?;
+  ensure(
+    String::from_utf8_lossy(&invalid.stderr).contains("--type"),
+    "the parser must name the missing type",
+  )?;
+  ensure(fs::read(&input)? == b"original archive", "parser exits must preserve the input")?;
+  ensure(
+    fs::read_dir(directory.path())?.count() == 1,
+    "parser exits must create no other files",
+  )?;
+  Ok(())
+}
+
+#[cfg(not(any(
+  feature = "legacy-16-le",
+  feature = "legacy-16-be",
+  feature = "legacy-32-le",
+  feature = "legacy-32-be",
+  feature = "legacy-64-le",
+  feature = "legacy-64-be",
+)))]
 #[test]
 fn missing_legacy_format_rejects_migration_without_changing_files() -> Result<(), CliTestFailure> {
   let directory = TempDir::new("chrono-rkyv-migrate-no-format")?;

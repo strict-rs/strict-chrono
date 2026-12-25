@@ -1,16 +1,20 @@
 name: All Tests and Builds
 
 env:
+  CARGO_REGISTRY_GLOBAL_CREDENTIAL_PROVIDERS: cargo:token
+  CARGO_REGISTRIES_CARGO_UPGRADE_TOKEN: ${{ secrets.CARGO_REGISTRIES_CARGO_UPGRADE_TOKEN }}
   # It's really `--all-features`, but not adding the mutually exclusive features from rkyv
   ALL_NON_EXCLUSIVE_FEATURES: --features "default unstable-locales rkyv-32 rkyv-validation serde arbitrary"
 
 on:
   push:
-    branches: [main, 0.5.x]
+    branches: [upgrade]
   pull_request:
 
 jobs:
   timezones:
+    env:
+      TZ: ${{ matrix.tz }}
     strategy:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
@@ -21,12 +25,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt
+      - run: rustup toolchain install nightly --profile minimal --component rustfmt
       - uses: Swatinem/rust-cache@v2
       - run: cargo test ${{ env.ALL_NON_EXCLUSIVE_FEATURES }} --color=always -- --color=always
 
-  # later this may be able to be included with the below
-  # kept separate for now as the following don't compile on 1.60
-  # * arbitrary (requires 1.63 as of v1.3.0)
   rust_msrv:
     strategy:
       matrix:
@@ -36,12 +38,9 @@ jobs:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: "1.62.0"
+          toolchain: "1.100.0"
       - uses: Swatinem/rust-cache@v2
-      # run --lib and --doc to avoid the long running integration tests
-      # which are run elsewhere
-      - run: |
-          cargo check --lib --features unstable-locales,wasmbind,oldtime,clock,winapi,serde
+      - run: cargo +1.100.0 check --lib --features unstable-locales,wasmbind,oldtime,clock,winapi,serde
 
   rust_versions:
     strategy:
@@ -74,6 +73,7 @@ jobs:
         with:
           components: rustfmt
       - uses: taiki-e/install-action@cargo-hack
+      - run: rustup toolchain install nightly --profile minimal --component rustfmt
       - uses: Swatinem/rust-cache@v2
       - run: |
           cargo hack check --feature-powerset --optional-deps arbitrary,serde \
@@ -90,6 +90,41 @@ jobs:
       - run: cargo test --no-default-features --features=unstable-locales
       - run: cargo test --no-default-features --features=alloc,unstable-locales
       - run: cargo test --no-default-features --features=now
+      - run: cargo test --features rkyv,rkyv-validation
+      - run: cargo test --features rkyv-16,rkyv-validation,serde
+      - run: cargo test --features rkyv-64,rkyv-validation,serde
+
+  private-tools:
+    runs-on: ubuntu-latest
+    env:
+      CARGO_REGISTRIES_CARGO_STRICT_TOKEN: ${{ secrets.CARGO_REGISTRIES_CARGO_STRICT_TOKEN }}
+      CARGO_REGISTRIES_STRICT_TOKEN: ${{ secrets.CARGO_REGISTRIES_STRICT_TOKEN }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            stask
+            chrono-rkyv-migrate
+      - name: Check the independent extension registry
+        working-directory: stask
+        run: |
+          cargo --config ../.github/registries.toml clippy --workspace --all-targets --all-features -- -D warnings
+          cargo --config ../.github/registries.toml test --workspace --all-features
+      - name: Test the converter with and without each archive format
+        working-directory: chrono-rkyv-migrate
+        run: |
+          cargo --config ../.github/registries.toml test --workspace
+          cargo --config ../.github/registries.toml test --workspace --no-default-features
+          cargo --config ../.github/registries.toml test --workspace --no-default-features --features cli
+          cargo --config ../.github/registries.toml test --workspace --no-default-features --features cli,legacy-16-le
+          cargo --config ../.github/registries.toml test --workspace --no-default-features --features cli,legacy-16-be
+          cargo --config ../.github/registries.toml test --workspace --no-default-features --features cli,legacy-32-be
+          cargo --config ../.github/registries.toml test --workspace --no-default-features --features cli,legacy-64-le
+          cargo --config ../.github/registries.toml test --workspace --no-default-features --features cli,legacy-64-be
 
   no_std:
     strategy:

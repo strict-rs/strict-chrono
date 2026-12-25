@@ -361,8 +361,12 @@ impl NaiveDate {
     let delta = flags.isoweek_delta();
     let (year, ordinal, flags) = if weekord <= delta {
       // ordinal < 1, previous year
-      let prevflags = YearFlags::from_year(year - 1);
-      (year - 1, weekord + prevflags.ndays() - delta, prevflags)
+      let year = match year.checked_sub(1) {
+        Some(year) => year,
+        None => return None,
+      };
+      let prevflags = YearFlags::from_year(year);
+      (year, weekord + prevflags.ndays() - delta, prevflags)
     } else {
       let ordinal = weekord - delta;
       let ndays = flags.ndays();
@@ -371,8 +375,12 @@ impl NaiveDate {
         (year, ordinal, flags)
       } else {
         // ordinal > ndays, next year
-        let nextflags = YearFlags::from_year(year + 1);
-        (year + 1, ordinal - ndays, nextflags)
+        let year = match year.checked_add(1) {
+          Some(year) => year,
+          None => return None,
+        };
+        let nextflags = YearFlags::from_year(year);
+        (year, ordinal - ndays, nextflags)
       }
     };
     NaiveDate::from_ordinal_and_flags(year, ordinal, flags)
@@ -631,7 +639,7 @@ impl NaiveDate {
   /// assert_eq!(
   ///   NaiveDate::from_ymd_opt(2014, 1, 1)
   ///     .unwrap()
-  ///     .checked_sub_months(Months::new(core::i32::MAX as u32 + 1)),
+  ///     .checked_sub_months(Months::new(i32::MAX as u32 + 1)),
   ///   None
   /// );
   /// ```
@@ -1386,7 +1394,7 @@ impl NaiveDate {
   /// }
   /// assert_eq!(count, 4);
   ///
-  /// for d in NaiveDate::from_ymd_opt(2016, 3, 1).unwrap().iter_days().rev().take(4) {
+  /// for d in NaiveDate::from_ymd_opt(2016, 2, 27).unwrap().iter_days().take(4).rev() {
   ///   count -= 1;
   ///   assert_eq!(d, expected[count]);
   /// }
@@ -1394,7 +1402,8 @@ impl NaiveDate {
   #[inline]
   pub const fn iter_days(&self) -> NaiveDateDaysIterator {
     NaiveDateDaysIterator {
-      value: *self
+      value: *self,
+      end:   NaiveDate::MAX,
     }
   }
 
@@ -1419,15 +1428,22 @@ impl NaiveDate {
   /// }
   /// assert_eq!(count, 4);
   ///
-  /// for d in NaiveDate::from_ymd_opt(2016, 3, 19).unwrap().iter_weeks().rev().take(4) {
+  /// for d in NaiveDate::from_ymd_opt(2016, 2, 27).unwrap().iter_weeks().take(4).rev() {
   ///   count -= 1;
   ///   assert_eq!(d, expected[count]);
   /// }
   /// ```
   #[inline]
   pub const fn iter_weeks(&self) -> NaiveDateWeeksIterator {
+    // Align the exclusive end with the weekday of the first date.
+    let weeks = NaiveDate::MAX.signed_duration_since(*self).num_weeks();
+    let end = match self.checked_add_days(Days::new((weeks * 7) as u64)) {
+      Some(end) => end,
+      None => *self,
+    };
     NaiveDateWeeksIterator {
-      value: *self
+      value: *self,
+      end,
     }
   }
 
@@ -2403,21 +2419,24 @@ impl From<NaiveDateTime> for NaiveDate {
 #[derive(Debug, Copy, Clone, Hash, PartialEq, PartialOrd, Eq, Ord)]
 pub struct NaiveDateDaysIterator {
   value: NaiveDate,
+  // The unconsumed dates form the half-open range `[value, end)`.
+  end:   NaiveDate,
 }
 
 impl Iterator for NaiveDateDaysIterator {
   type Item = NaiveDate;
 
   fn next(&mut self) -> Option<Self::Item> {
-    // We return the current value, and have no way to return `NaiveDate::MAX`.
+    if self.value >= self.end {
+      return None;
+    }
     let current = self.value;
-    // This can't panic because current is < NaiveDate::MAX:
     self.value = current.succ_opt()?;
     Some(current)
   }
 
   fn size_hint(&self) -> (usize, Option<usize>) {
-    let exact_size = NaiveDate::MAX.signed_duration_since(self.value).num_days();
+    let exact_size = self.end.signed_duration_since(self.value).num_days();
     (exact_size as usize, Some(exact_size as usize))
   }
 }
@@ -2426,10 +2445,21 @@ impl ExactSizeIterator for NaiveDateDaysIterator {}
 
 impl DoubleEndedIterator for NaiveDateDaysIterator {
   fn next_back(&mut self) -> Option<Self::Item> {
-    // We return the current value, and have no way to return `NaiveDate::MIN`.
-    let current = self.value;
-    self.value = current.pred_opt()?;
-    Some(current)
+    if self.value >= self.end {
+      return None;
+    }
+    self.end = self.end.pred_opt()?;
+    Some(self.end)
+  }
+
+  fn nth_back(&mut self, n: usize) -> Option<Self::Item> {
+    // A bounded prefix can skip the entire unused tail in constant time.
+    if n >= self.len() {
+      self.end = self.value;
+      return None;
+    }
+    self.end = self.end.checked_sub_days(Days::new(n as u64 + 1))?;
+    Some(self.end)
   }
 }
 
@@ -2439,19 +2469,24 @@ impl FusedIterator for NaiveDateDaysIterator {}
 #[derive(Debug, Copy, Clone, Hash, PartialEq, PartialOrd, Eq, Ord)]
 pub struct NaiveDateWeeksIterator {
   value: NaiveDate,
+  // The exclusive end shares the starting weekday.
+  end:   NaiveDate,
 }
 
 impl Iterator for NaiveDateWeeksIterator {
   type Item = NaiveDate;
 
   fn next(&mut self) -> Option<Self::Item> {
+    if self.value >= self.end {
+      return None;
+    }
     let current = self.value;
     self.value = current.checked_add_days(Days::new(7))?;
     Some(current)
   }
 
   fn size_hint(&self) -> (usize, Option<usize>) {
-    let exact_size = NaiveDate::MAX.signed_duration_since(self.value).num_weeks();
+    let exact_size = self.end.signed_duration_since(self.value).num_weeks();
     (exact_size as usize, Some(exact_size as usize))
   }
 }
@@ -2460,9 +2495,20 @@ impl ExactSizeIterator for NaiveDateWeeksIterator {}
 
 impl DoubleEndedIterator for NaiveDateWeeksIterator {
   fn next_back(&mut self) -> Option<Self::Item> {
-    let current = self.value;
-    self.value = current.checked_sub_days(Days::new(7))?;
-    Some(current)
+    if self.value >= self.end {
+      return None;
+    }
+    self.end = self.end.checked_sub_days(Days::new(7))?;
+    Some(self.end)
+  }
+
+  fn nth_back(&mut self, n: usize) -> Option<Self::Item> {
+    if n >= self.len() {
+      self.end = self.value;
+      return None;
+    }
+    self.end = self.end.checked_sub_days(Days::new((n as u64 + 1) * 7))?;
+    Some(self.end)
   }
 }
 

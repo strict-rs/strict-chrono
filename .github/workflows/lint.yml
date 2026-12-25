@@ -1,12 +1,14 @@
 name: lint
 
 env:
+  CARGO_REGISTRY_GLOBAL_CREDENTIAL_PROVIDERS: cargo:token
+  CARGO_REGISTRIES_CARGO_UPGRADE_TOKEN: ${{ secrets.CARGO_REGISTRIES_CARGO_UPGRADE_TOKEN }}
   # It's really `--all-features`, but not adding the mutually exclusive features from rkyv
   ALL_NON_EXCLUSIVE_FEATURES: --features "default unstable-locales rkyv-64 rkyv-validation serde arbitrary"
 
 on:
   push:
-    branches: [main, 0.5.x]
+    branches: [upgrade]
   pull_request:
 
 jobs:
@@ -20,9 +22,13 @@ jobs:
           targets: x86_64-unknown-linux-gnu, x86_64-pc-windows-msvc
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
-      - run: cargo fmt --check -- --color=always
-      - run: cargo fmt --check --manifest-path fuzz/Cargo.toml
-      - run: cargo fmt --check --manifest-path bench/Cargo.toml
+      - run: rustup toolchain install nightly --profile minimal --component rustfmt
+      - run: cargo +nightly fmt --all --check -- --color=always
+      - run: cargo +nightly fmt --all --check --manifest-path fuzz/Cargo.toml
+      - run: cargo +nightly fmt --all --check --manifest-path bench/Cargo.toml
+      - run: cargo +nightly fmt --all --check --manifest-path ci/core-test/Cargo.toml
+      - run: cargo +nightly fmt --all --check --manifest-path chrono-rkyv-migrate/Cargo.toml
+      - run: cargo +nightly fmt --all --check --manifest-path stask/Cargo.toml
       - run: |
           cargo clippy ${{ env.ALL_NON_EXCLUSIVE_FEATURES }} --all-targets --color=always \
             -- -D warnings

@@ -3,6 +3,11 @@
 [Chrono][docsrs]: Timezone-aware date and time handling
 ========================================
 
+> [!WARNING]
+> The upstream maintainers have deprecated Chrono and ended maintenance. They have also ended timezone database updates for `chrono-tz` and recommend [jiff](https://crates.io/crates/jiff) or [time](https://crates.io/crates/time). See [chronotope/chrono#1768](https://github.com/chronotope/chrono/issues/1768) and [RUSTSEC-2026-0543](https://rustsec.org/advisories/RUSTSEC-2026-0543.html) for details.
+
+This fork publishes the upstream-compatible `chrono` library to `cargo-upgrade`. The badges below link to upstream resources.
+
 [![Chrono GitHub Actions][gh-image]][gh-checks]
 [![Chrono on crates.io][cratesio-image]][cratesio]
 [![Chrono on docs.rs][docsrs-image]][docsrs]
@@ -32,13 +37,11 @@ Chrono aims to provide all functionality needed to do correct operations on date
   the current timezone of the OS.
 * Types and operations are implemented to be reasonably efficient.
 
-Timezone data is not shipped with chrono by default to limit binary sizes. Use the companion crate
-[Chrono-TZ](https://crates.io/crates/chrono-tz) or [`tzfile`](https://crates.io/crates/tzfile) for
-full timezone support.
+Chrono reads local timezone data from the operating system. Applications that need named timezones must provide a timezone database. Check the data revision before using [Chrono-TZ](https://crates.io/crates/chrono-tz) or [`tzfile`](https://crates.io/crates/tzfile).
 
 ## Documentation
 
-See [docs.rs](https://docs.rs/chrono/latest/chrono/) for the API reference.
+Run `cargo doc --no-deps --open` to read the API reference for this checkout. The [upstream documentation](https://docs.rs/chrono/latest/chrono/) describes the crates.io release.
 
 ## Limitations
 
@@ -76,11 +79,8 @@ Optional features:
 The `rkyv-16`, `rkyv-32`, and `rkyv-64` selectors are mutually exclusive with one another. Each
 selector implies the base `rkyv` integration, as does `rkyv-validation`.
 
-`rkyv` `0.8` archives are not compatible with `rkyv` `0.7` archives. This workspace includes
-[`chrono-rkyv-migrate`](./chrono-rkyv-migrate), an unpublished companion library and CLI that
-checked-decodes the frozen `0.7` chrono layouts and emits canonical little-endian `0.8` archives.
-Choose the legacy pointer width and endianness at compile time; application containers and custom
-timezone schemas provide their own decoder through the companion's `LegacyDecode` extension trait.
+`rkyv` `0.8` archives are incompatible with `0.7` archives. The independent [`chrono-rkyv-migrate` workspace](https://github.com/strict-rs/strict-chrono/tree/upgrade/chrono-rkyv-migrate) provides an unpublished library and CLI that validate frozen `0.7` Chrono layouts and emit canonical little-endian `0.8` archives. Select the legacy pointer width and byte order at compile time. Application containers and custom timezone schemas can supply their own decoder through `LegacyDecode`.
+
 See the [rkyv `0.8.0` release notes] for the upstream format boundary.
 
 [serde]: https://github.com/serde-rs/serde
@@ -89,10 +89,7 @@ See the [rkyv `0.8.0` release notes] for the upstream format boundary.
 
 ## Rust version requirements
 
-The Minimum Supported Rust Version (MSRV) is currently **Rust 1.62.0**.
-
-The MSRV is explicitly tested in CI. It may be bumped in minor releases, but this is not done
-lightly.
+This fork uses Rust 2024 and requires **Rust 1.100** or newer. The Windows bindings test also needs the nightly Rustfmt component to reproduce the checked-in layout.
 
 ## License
 

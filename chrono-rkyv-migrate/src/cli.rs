@@ -86,13 +86,13 @@ enum Destination {
 
 /// Runs the CLI with a compiled legacy archive format.
 pub(super) fn run() -> ExitCode {
-  match execute(options().run()) {
+  options().run_with(|parsed| match execute(parsed) {
     Ok(()) => ExitCode::SUCCESS,
     Err(error) => {
       eprintln!("chrono-rkyv-migrate: {error}");
       ExitCode::FAILURE
     }
-  }
+  })
 }
 
 /// Builds the maintained `bpaf` command parser.

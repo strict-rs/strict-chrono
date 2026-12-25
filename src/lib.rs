@@ -1,5 +1,18 @@
 //! # Chrono: Date and Time for Rust
 //!
+//! <div class="warning">
+//!
+//! The upstream maintainers have deprecated Chrono and ended maintenance. They have also ended
+//! timezone database updates for `chrono-tz` and recommend [jiff] or [time]. See [#1768] and
+//! [RUSTSEC-2026-0543] for details.
+//!
+//! </div>
+//!
+//! [jiff]: https://crates.io/crates/jiff
+//! [time]: https://crates.io/crates/time
+//! [#1768]: https://github.com/chronotope/chrono/issues/1768
+//! [RUSTSEC-2026-0543]: https://rustsec.org/advisories/RUSTSEC-2026-0543.html
+//!
 //! Chrono aims to provide all functionality needed to do correct operations on dates and times in
 //! the [proleptic Gregorian calendar]:
 //!
@@ -11,8 +24,9 @@
 //! * The [`Local`] timezone works with the current timezone of the OS.
 //! * Types and operations are implemented to be reasonably efficient.
 //!
-//! Timezone data is not shipped with chrono by default to limit binary sizes. Use the companion
-//! crate [Chrono-TZ] or [`tzfile`] for full timezone support.
+//! Chrono reads local timezone data from the operating system. Applications that need named
+//! timezones must provide a timezone database. Check the data revision before using [Chrono-TZ] or
+//! [`tzfile`].
 //!
 //! [proleptic Gregorian calendar]: https://en.wikipedia.org/wiki/Proleptic_Gregorian_calendar
 //! [Chrono-TZ]: https://crates.io/crates/chrono-tz
@@ -60,7 +74,7 @@
 //!
 //! [serde]: https://github.com/serde-rs/serde
 //! [rkyv]: https://github.com/rkyv/rkyv
-//! [`chrono-rkyv-migrate`]: https://github.com/strict-rs/strict-chrono/tree/main/chrono-rkyv-migrate
+//! [`chrono-rkyv-migrate`]: https://github.com/strict-rs/strict-chrono/tree/upgrade/chrono-rkyv-migrate
 //! [cargo docs]: https://doc.rust-lang.org/cargo/reference/specifying-dependencies.html#choosing-features
 //!
 //! ## Overview
@@ -289,7 +303,7 @@
 //! additional C library. This functionality is under the feature `unstable-locales`:
 //!
 //! ```toml
-//! chrono = { version = "0.4", features = ["unstable-locales"] }
+//! chrono = { version = "0.4", registry = "cargo-upgrade", features = ["unstable-locales"] }
 //! ```
 //!
 //! The `unstable-locales` feature requires and implies at least the `alloc` feature.
@@ -448,10 +462,7 @@
 //!
 //! ## Rust version requirements
 //!
-//! The Minimum Supported Rust Version (MSRV) is currently **Rust 1.61.0**.
-//!
-//! The MSRV is explicitly tested in CI. It may be bumped in minor releases, but this is not done
-//! lightly.
+//! This fork uses Rust 2024 and requires **Rust 1.100** or newer.
 //!
 //! ## Relation between chrono and time 0.1
 //!
