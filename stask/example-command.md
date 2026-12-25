@@ -18,7 +18,7 @@ template-stask = { version = "0.17.1", registry = "cargo-strict" }
 thiserror = { version = "2.1.2", registry = "cargo-upgrade" }
 ```
 
-Once the strict `thiserror` runtime and its exact derive are published, select `cargo-strict` for the next update. Redirect incoming crates.io and legacy requests to that pair, remove any redirect back to the same registry, and refresh the runner lock.
+Keep the upgrade runtime with its exact upgrade derive. Once the strict runtime and a compatible derive are available, select `cargo-strict` for the runtime and let its `~2.1.2` requirement select the derive. Redirect incoming requests for the runtime, remove any same-index redirects, and refresh the runner lock.
 
 ## Register the command
 

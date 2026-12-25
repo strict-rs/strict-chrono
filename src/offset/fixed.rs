@@ -51,20 +51,15 @@ impl FixedOffset {
   /// ```
   /// use chrono::FixedOffset;
   /// use chrono::TimeZone;
-  /// # #[cfg(feature = "alloc")]
   /// # fn main() -> impl std::process::Termination {
   /// let datetime = FixedOffset::east_opt(18_000)
   ///   .and_then(|zone| zone.with_ymd_and_hms(2016, 11, 8, 0, 0, 0).single());
-  /// let wire = datetime.map(|instant| instant.to_rfc3339());
-  /// strict_test_support::ensure_eq(
-  ///   wire,
-  ///   Some("2016-11-08T00:00:00+05:00".to_owned()),
-  ///   "five-hour offset",
-  /// )
-  /// .map(drop)
-  /// # }
+  /// # #[cfg(feature = "alloc")]
+  /// # let (actual, expected) = (datetime.map(|instant| instant.to_rfc3339()), "2016-11-08T00:00:00+05:00".to_owned());
   /// # #[cfg(not(feature = "alloc"))]
-  /// # fn main() {}
+  /// let (actual, expected) = (datetime.map(|instant| instant.offset().local_minus_utc()), 18_000);
+  /// strict_test_support::ensure_eq(actual, Some(expected), "five hours east of UTC").map(drop)
+  /// # }
   /// ```
   #[must_use]
   pub const fn east_opt(seconds: i32) -> Option<Self> {
@@ -87,20 +82,15 @@ impl FixedOffset {
   /// ```
   /// use chrono::FixedOffset;
   /// use chrono::TimeZone;
-  /// # #[cfg(feature = "alloc")]
   /// # fn main() -> impl std::process::Termination {
   /// let datetime = FixedOffset::west_opt(18_000)
   ///   .and_then(|zone| zone.with_ymd_and_hms(2016, 11, 8, 0, 0, 0).single());
-  /// let wire = datetime.map(|instant| instant.to_rfc3339());
-  /// strict_test_support::ensure_eq(
-  ///   wire,
-  ///   Some("2016-11-08T00:00:00-05:00".to_owned()),
-  ///   "five-hour offset",
-  /// )
-  /// .map(drop)
-  /// # }
+  /// # #[cfg(feature = "alloc")]
+  /// # let (actual, expected) = (datetime.map(|instant| instant.to_rfc3339()), "2016-11-08T00:00:00-05:00".to_owned());
   /// # #[cfg(not(feature = "alloc"))]
-  /// # fn main() {}
+  /// let (actual, expected) = (datetime.map(|instant| instant.offset().local_minus_utc()), -18_000);
+  /// strict_test_support::ensure_eq(actual, Some(expected), "five hours west of UTC").map(drop)
+  /// # }
   /// ```
   #[must_use]
   pub const fn west_opt(seconds: i32) -> Option<Self> {

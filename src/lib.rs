@@ -1,5 +1,18 @@
 //! # Chrono: Date and Time for Rust
 //!
+//! <div class="warning">
+//!
+//! The upstream maintainers have deprecated Chrono and ended maintenance. They have also ended
+//! timezone database updates for `chrono-tz` and recommend [jiff] or [time]. See [#1768] and
+//! [RUSTSEC-2026-0543] for details.
+//!
+//! </div>
+//!
+//! [jiff]: https://crates.io/crates/jiff
+//! [time]: https://crates.io/crates/time
+//! [#1768]: https://github.com/chronotope/chrono/issues/1768
+//! [RUSTSEC-2026-0543]: https://rustsec.org/advisories/RUSTSEC-2026-0543.html
+//!
 //! Chrono aims to provide all functionality needed to do correct operations on dates and times in
 //! the [proleptic Gregorian calendar]:
 //!
@@ -11,8 +24,9 @@
 //! * The [`Local`] timezone works with the current timezone of the OS.
 //! * Types and operations are implemented to be reasonably efficient.
 //!
-//! Timezone data is not shipped with chrono by default to limit binary sizes. Use the companion
-//! crate [Chrono-TZ] or [`tzfile`] for full timezone support.
+//! Chrono reads local timezone data from the operating system. Applications that need named
+//! timezones must provide a timezone database. Check the data revision before using [Chrono-TZ] or
+//! [`tzfile`].
 //!
 //! [proleptic Gregorian calendar]: https://en.wikipedia.org/wiki/Proleptic_Gregorian_calendar
 //! [Chrono-TZ]: https://crates.io/crates/chrono-tz

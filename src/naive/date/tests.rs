@@ -891,9 +891,9 @@ fn iterators_stop_at_both_calendar_limits() -> crate::PredicateTest<Option<[Vec<
   let paths: Option<[Vec<NaiveDate>; 4]> = (|| {
     Some([
       NaiveDate::from_ymd_opt(MAX_YEAR, 12, 29)?.iter_days().take(4).collect(),
-      NaiveDate::from_ymd_opt(MIN_YEAR, 1, 3)?.iter_days().rev().take(4).collect(),
+      NaiveDate::MIN.iter_days().take(3).rev().take(2).collect(),
       NaiveDate::from_ymd_opt(MAX_YEAR, 12, 12)?.iter_weeks().take(4).collect(),
-      NaiveDate::from_ymd_opt(MIN_YEAR, 1, 15)?.iter_weeks().rev().take(4).collect(),
+      NaiveDate::MIN.iter_weeks().take(3).rev().take(2).collect(),
     ])
   })();
   let endpoints = [
@@ -923,6 +923,66 @@ fn iterators_stop_at_both_calendar_limits() -> crate::PredicateTest<Option<[Vec<
 
 /// A forward iterator's lower and upper bound at the full and short calendar ranges.
 type CalendarHints = [(usize, Option<usize>); 4];
+
+/// Every returned date and the bounds before each step through a short range.
+type CalendarWalk = ([Option<NaiveDate>; 5], CalendarHints);
+
+/// Take the final date, the first date, and the middle date, then poll both ends again.
+fn walk_both_ends(mut dates: impl DoubleEndedIterator<Item = NaiveDate>) -> CalendarWalk {
+  let initial = dates.size_hint();
+  let last = dates.next_back();
+  let after_back = dates.size_hint();
+  let first = dates.next();
+  let after_front = dates.size_hint();
+  let middle = dates.nth_back(0);
+  let after_middle = dates.size_hint();
+  ([last, first, middle, dates.next(), dates.next_back()], [
+    initial, after_back, after_front, after_middle,
+  ])
+}
+
+#[test]
+fn both_ends_share_the_remaining_calendar_steps() -> crate::ComparisonTest<Option<[CalendarWalk; 2]>> {
+  let december = |day| NaiveDate::from_ymd_opt(MAX_YEAR, 12, day);
+  let observed = december(28)
+    .zip(december(8))
+    .map(|(daily, weekly)| [walk_both_ends(daily.iter_days()), walk_both_ends(weekly.iter_weeks())]);
+  let bounds = [3, 2, 1, 0].map(|left| (left, Some(left)));
+  let expected = [
+    ([december(30), december(28), december(29), None, None], bounds),
+    ([december(22), december(8), december(15), None, None], bounds),
+  ];
+  strict_test_support::ensure_eq(
+    observed,
+    Some(expected),
+    "both ends consume one range on the original day or weekday",
+  )
+  .map(drop)
+  .map_err(Box::new)
+}
+
+#[test]
+fn skipping_past_the_back_exhausts_both_ends() -> crate::ComparisonTest<Option<[Option<NaiveDate>; 6]>> {
+  let actual = NaiveDate::MAX.checked_sub_days(Days::new(22)).map(|start| {
+    let mut days = start.iter_days();
+    let mut weeks = start.iter_weeks();
+    [
+      days.nth_back(22),
+      days.next(),
+      days.next_back(),
+      weeks.nth_back(usize::MAX),
+      weeks.next_back(),
+      weeks.next(),
+    ]
+  });
+  strict_test_support::ensure_eq(
+    actual,
+    Some([None; 6]),
+    "oversized skips exhaust the iterator without wrapping the count",
+  )
+  .map(drop)
+  .map_err(Box::new)
+}
 
 #[test]
 fn forward_size_hints_preserve_the_platform_length_limit() -> crate::ComparisonTest<Option<CalendarHints>> {

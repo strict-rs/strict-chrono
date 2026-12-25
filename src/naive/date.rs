@@ -1336,7 +1336,8 @@ impl NaiveDate {
   }
 
   #[must_use]
-  /// Returns an iterator that steps by days across all representable dates.
+  /// Iterate by days from this date up to, but excluding, [`NaiveDate::MAX`].
+  /// Use `take(n).rev()` to visit the first `n` days in reverse order.
   ///
   /// # Example
   ///
@@ -1348,8 +1349,8 @@ impl NaiveDate {
   ///   .map(|(month, day)| NaiveDate::from_ymd_opt(2016, month, day));
   /// let forward = NaiveDate::from_ymd_opt(2016, 2, 27)
   ///   .map(|day| day.iter_days().take(4).map(Some).collect::<Vec<_>>());
-  /// let backward = NaiveDate::from_ymd_opt(2016, 3, 1)
-  ///   .map(|day| day.iter_days().rev().take(4).map(Some).collect::<Vec<_>>());
+  /// let backward = NaiveDate::from_ymd_opt(2016, 2, 27)
+  ///   .map(|day| day.iter_days().take(4).rev().map(Some).collect::<Vec<_>>());
   ///
   /// strict_test_support::ensure_eq(
   ///   (forward, backward),
@@ -1365,12 +1366,16 @@ impl NaiveDate {
   #[inline]
   pub const fn iter_days(self) -> NaiveDateDaysIterator {
     NaiveDateDaysIterator {
-      value: self
+      dates: CalendarSteps {
+        front:     self,
+        remaining: Self::MAX.days_since(self).unsigned_abs(),
+      },
     }
   }
 
   #[must_use]
-  /// Returns an iterator that steps by weeks across all representable dates.
+  /// Iterate by whole weeks from this date. The exclusive end is the last occurrence
+  /// of the starting weekday on or before [`NaiveDate::MAX`].
   ///
   /// # Example
   ///
@@ -1382,8 +1387,8 @@ impl NaiveDate {
   ///   .map(|(month, day)| NaiveDate::from_ymd_opt(2016, month, day));
   /// let forward = NaiveDate::from_ymd_opt(2016, 2, 27)
   ///   .map(|day| day.iter_weeks().take(4).map(Some).collect::<Vec<_>>());
-  /// let backward = NaiveDate::from_ymd_opt(2016, 3, 19)
-  ///   .map(|day| day.iter_weeks().rev().take(4).map(Some).collect::<Vec<_>>());
+  /// let backward = NaiveDate::from_ymd_opt(2016, 2, 27)
+  ///   .map(|day| day.iter_weeks().take(4).rev().map(Some).collect::<Vec<_>>());
   ///
   /// strict_test_support::ensure_eq(
   ///   (forward, backward),
@@ -1399,7 +1404,10 @@ impl NaiveDate {
   #[inline]
   pub const fn iter_weeks(self) -> NaiveDateWeeksIterator {
     NaiveDateWeeksIterator {
-      value: self
+      dates: CalendarSteps {
+        front:     self,
+        remaining: Self::MAX.days_since(self).unsigned_abs().div_euclid(7),
+      },
     }
   }
 
@@ -2256,32 +2264,56 @@ impl From<NaiveDateTime> for NaiveDate {
   }
 }
 
-/// Report an exact calendar distance whenever the target can hold it as an iterator length.
-fn calendar_size_hint(steps: i64) -> (usize, Option<usize>) {
-  let exact = usize::try_from(steps).ok();
-  (exact.unwrap_or(usize::MAX), exact)
+/// Both ends consume the same whole steps. The count fits in `u32` even on a 16-bit target.
+#[derive(Debug, Clone, Hash, PartialEq, PartialOrd, Eq, Ord)]
+struct CalendarSteps<const DAYS: u32> {
+  /// First date still available from the front.
+  front:     NaiveDate,
+  /// Number of full steps from the front to the exclusive end.
+  remaining: u32,
+}
+
+impl<const DAYS: u32> CalendarSteps<DAYS> {
+  /// Advance one whole step and retain the previous front.
+  fn advance(&mut self) -> Option<NaiveDate> {
+    let remaining = self.remaining.checked_sub(1)?;
+    let first = self.front;
+    self.front = first.checked_add_days(Days::new(u64::from(DAYS)))?;
+    self.remaining = remaining;
+    Some(first)
+  }
+
+  /// Consume the skipped suffix and the next date from the back in constant time.
+  fn nth_back(&mut self, skip: usize) -> Option<NaiveDate> {
+    self.remaining = self.remaining.saturating_sub(u32::try_from(skip).unwrap_or(u32::MAX));
+    self.remaining = self.remaining.checked_sub(1)?;
+    let offset = u64::from(self.remaining).saturating_mul(u64::from(DAYS));
+    self.front.checked_add_days(Days::new(offset))
+  }
+
+  /// Report an exact length when the target can represent it.
+  fn size_hint(&self) -> (usize, Option<usize>) {
+    let exact = usize::try_from(self.remaining).ok();
+    (exact.unwrap_or(usize::MAX), exact)
+  }
 }
 
 /// Iterator over `NaiveDate` with a step size of one day.
 #[derive(Debug, Clone, Hash, PartialEq, PartialOrd, Eq, Ord)]
 pub struct NaiveDateDaysIterator {
-  /// Date from which the day iterator advances or retreats.
-  value: NaiveDate,
+  /// Unconsumed daily range.
+  dates: CalendarSteps<1>,
 }
 
 impl Iterator for NaiveDateDaysIterator {
   type Item = NaiveDate;
 
   fn next(&mut self) -> Option<Self::Item> {
-    // We return the current value, and have no way to return `NaiveDate::MAX`.
-    let current = self.value;
-    // This can't panic because current is < NaiveDate::MAX:
-    self.value = current.succ_opt()?;
-    Some(current)
+    self.dates.advance()
   }
 
   fn size_hint(&self) -> (usize, Option<usize>) {
-    calendar_size_hint(NaiveDate::MAX.signed_duration_since(self.value).num_days())
+    self.dates.size_hint()
   }
 }
 
@@ -2291,10 +2323,11 @@ impl ExactSizeIterator for NaiveDateDaysIterator {}
 
 impl DoubleEndedIterator for NaiveDateDaysIterator {
   fn next_back(&mut self) -> Option<Self::Item> {
-    // We return the current value, and have no way to return `NaiveDate::MIN`.
-    let current = self.value;
-    self.value = current.pred_opt()?;
-    Some(current)
+    self.dates.nth_back(0)
+  }
+
+  fn nth_back(&mut self, n: usize) -> Option<Self::Item> {
+    self.dates.nth_back(n)
   }
 }
 
@@ -2303,21 +2336,19 @@ impl FusedIterator for NaiveDateDaysIterator {}
 /// Iterator over `NaiveDate` with a step size of one week.
 #[derive(Debug, Clone, Hash, PartialEq, PartialOrd, Eq, Ord)]
 pub struct NaiveDateWeeksIterator {
-  /// Date from which the week iterator advances or retreats.
-  value: NaiveDate,
+  /// Unconsumed range on the starting weekday.
+  dates: CalendarSteps<7>,
 }
 
 impl Iterator for NaiveDateWeeksIterator {
   type Item = NaiveDate;
 
   fn next(&mut self) -> Option<Self::Item> {
-    let current = self.value;
-    self.value = current.checked_add_days(Days::new(7))?;
-    Some(current)
+    self.dates.advance()
   }
 
   fn size_hint(&self) -> (usize, Option<usize>) {
-    calendar_size_hint(NaiveDate::MAX.signed_duration_since(self.value).num_weeks())
+    self.dates.size_hint()
   }
 }
 
@@ -2327,9 +2358,11 @@ impl ExactSizeIterator for NaiveDateWeeksIterator {}
 
 impl DoubleEndedIterator for NaiveDateWeeksIterator {
   fn next_back(&mut self) -> Option<Self::Item> {
-    let current = self.value;
-    self.value = current.checked_sub_days(Days::new(7))?;
-    Some(current)
+    self.dates.nth_back(0)
+  }
+
+  fn nth_back(&mut self, n: usize) -> Option<Self::Item> {
+    self.dates.nth_back(n)
   }
 }
 
