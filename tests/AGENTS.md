@@ -10,11 +10,11 @@ Each Cargo integration-test target here is narrowly `#[cfg]`-gated so it only co
 - `wasm.rs` checks JavaScript date conversions and local timezone behavior on JavaScript WebAssembly targets with `clock` and `wasmbind`. Its wall-clock comparison uses host Unix seconds in `NOW` and the expected host offset in `TZ`. `clock_wasm.rs` also checks invalid JavaScript dates, calendar endpoints, and millisecond precision.
 - `defmt/` is a standalone Linux host test that uses GNU Binutils (`ld.bfd`). Run `cargo test --manifest-path tests/defmt/Cargo.toml` from the repository root. The fixture emits frames through `defmt-stdout`, and the stock decoder reads the messages using the executable's own format table. This checks owned literal and whitespace payloads, directive tags, signed ISO dates, wide day counts, and reported errors.
 
-Both WebAssembly targets run as named `bun:test` cases. Install `wasm-bindgen-test-runner` from the same Bun branch as the bindings in `Cargo.toml`, then run the suites from the repository root with Bun on `PATH`.
+Both WebAssembly targets run as named `bun:test` cases. Match the version of `wasm-bindgen-test-runner` to the selected `wasm-bindgen` release on `cargo-upgrade`. Run both suites from the repository root with Bun on `PATH`.
 
 ```bash
-cargo install --git https://github.com/strict-rs/wasm-bindgen.git --branch bun --bin wasm-bindgen-test-runner wasm-bindgen-cli
-TZ=UTC NOW=$(date -u +%s) bun run cargo test --target wasm32-unknown-unknown --features wasmbind --test wasm --test clock_wasm
+cargo install --registry cargo-upgrade --version '=0.2.132' --bin wasm-bindgen-test-runner wasm-bindgen-cli
+TZ=UTC NOW=$(date -u +%s) cargo test --target wasm32-unknown-unknown --features wasmbind --test wasm --test clock_wasm
 ```
 
 ## tzdata fixtures (not test code)

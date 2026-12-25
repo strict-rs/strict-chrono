@@ -7,6 +7,7 @@ publish = false
 
 # Keep the Linux host logger, decoder and linker settings outside the Chrono workspace.
 [workspace]
+resolver = "3"
 
 [[bin]]
 name = "chrono-defmt-tests"
@@ -20,12 +21,16 @@ defmt-stdout = "0.1.4"
 
 [dev-dependencies]
 defmt-decoder = "=1.2.0"
-strict-standard = { version = "0.2.0", registry = "strict" }
-strict-test-support = { version = "0.2.0", registry = "strict", default-features = false, features = ["standard"] }
-thiserror = { version = "2.1.0", registry = "strict" }
+strict-standard = { version = "0.5.3", registry = "cargo-strict" }
+strict-test-support = { version = "0.5.3", registry = "cargo-strict", default-features = false, features = ["standard"] }
+thiserror = { version = "2.1.2", registry = "cargo-upgrade" }
 
 # Keep the procedural macro types shared across this independent workspace.
 [patch.crates-io]
-proc-macro2 = { version = "=1.0.108", registry = "strict" }
-quote = { version = "=1.0.48", registry = "strict" }
-syn = { version = "=3.0.11", registry = "strict" }
+chrono = { path = "../.." }
+js-sys = { version = "0.3.109", registry = "cargo-upgrade" }
+proc-macro2 = { version = "1.0.111", registry = "cargo-upgrade" }
+quote = { version = "1.0.50", registry = "cargo-upgrade" }
+syn = { version = "3.0.13", registry = "cargo-upgrade" }
+thiserror = { version = "2.1.3", registry = "cargo-upgrade" }
+wasm-bindgen = { version = "0.2.132", registry = "cargo-upgrade" }

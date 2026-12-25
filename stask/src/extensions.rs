@@ -10,5 +10,5 @@
   reason = "this module owns the registration of repository-specific extension commands"
 )]
 pub fn commands() -> template_stask::RegistryResult<()> {
-  template_stask::empty_registry("rust-template extensions")
+  template_stask::empty_registry("strict-chrono extensions")
 }
