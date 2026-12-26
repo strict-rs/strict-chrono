@@ -1,3 +1,3 @@
 ## Style
 
-Library layer — kept mergeable with upstream `chronotope/chrono`. `#[test]`/`#[wasm_bindgen_test]` functions returning `()`, `assert_eq!`/`assert!`, `unwrap()`, and the module-level `#[allow(dead_code)]` on the cfg-conditional `DATE_PATH` are intentional upstream idioms; do not convert them to the strict `Result<(), TestFailure>` + `ensure*` vocabulary.
+Keep the native `#[test]` and `#[wasm_bindgen_test]` style on the upgrade branch. Preserve upstream assertions and the public library's independence from private test tooling.
