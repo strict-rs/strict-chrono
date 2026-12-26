@@ -1,6 +1,6 @@
 [package]
 name = "stask"
-version = "0.5.2"
+version = "0.5.3"
 edition = "2024"
 authors = ["Kang Seonghoon <public+rust@mearie.org>", "Brandon W Maister <quodlibetor@gmail.com>", "Takumi Shimada <hello@takumi.earth>"]
 repository = "https://github.com/strict-rs/strict-chrono"
@@ -23,20 +23,20 @@ path = "src/main.rs"
 resolver = "3"
 
 [dependencies]
-template-stask = { version = "0.17.1", registry = "cargo-strict" }
+template-stask = { version = "0.17.2", registry = "cargo-strict" }
 
-[patch.cargo-strict]
-thiserror = { version = "2.1.3", registry = "cargo-upgrade" }
+[patch.cargo-upgrade]
+thiserror = { version = "2.1.2", registry = "cargo-strict" }
 
 [patch.crates-io]
 proc-macro2 = { version = "1.0.111", registry = "cargo-upgrade" }
 quote = { version = "1.0.50", registry = "cargo-upgrade" }
 syn = { version = "3.0.13", registry = "cargo-upgrade" }
-thiserror = { version = "2.1.3", registry = "cargo-upgrade" }
+thiserror = { version = "2.1.2", registry = "cargo-strict" }
 
 [patch.strict]
 logos = { version = "0.17.2", registry = "cargo-strict" }
-thiserror = { version = "2.1.3", registry = "cargo-upgrade" }
+thiserror = { version = "2.1.2", registry = "cargo-strict" }
 parking_lot = { version = "0.13.4", registry = "cargo-upgrade" }
 taplo = { version = "0.16.2", registry = "cargo-strict" }
 
