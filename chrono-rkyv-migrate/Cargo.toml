@@ -1,6 +1,6 @@
 [package]
 name = "chrono-rkyv-migrate"
-version = "0.4.47"
+version = "0.4.48"
 # Pinned, not inherited: `rkyv` 0.7's `#[archive(check_bytes)]` derive expands `unsafe fn check_bytes` bodies whose raw-pointer reads and nested `CheckBytes` calls sit outside an `unsafe` block, which edition 2024 reports through `unsafe_op_in_unsafe_fn`. `bytecheck_derive` 0.6 targets edition 2021 and the `=0.7.46` legacy dependency is frozen for archive-format fidelity, so this isolated compatibility package hosts that generated code in the edition its derive was written against.
 edition = "2021"
 rust-version = "1.100"
@@ -38,14 +38,9 @@ thiserror = { version = "2.1.2", registry = "cargo-upgrade" }
 strict-test-support = { version = "0.5.3", registry = "cargo-strict" }
 
 [patch.crates-io]
-js-sys = { version = "0.3.109", registry = "cargo-upgrade" }
 proc-macro2 = { version = "1.0.111", registry = "cargo-upgrade" }
 quote = { version = "1.0.50", registry = "cargo-upgrade" }
 syn = { version = "3.0.13", registry = "cargo-upgrade" }
-wasm-bindgen = { version = "0.2.132", registry = "cargo-upgrade" }
-
-[patch.strict]
-thiserror = { version = "2.1.3", registry = "cargo-upgrade" }
 
 [[bin]]
 name = "chrono-rkyv-migrate"
