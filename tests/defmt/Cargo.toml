@@ -29,7 +29,7 @@ thiserror = { version = "2.1.2", registry = "cargo-upgrade" }
 [patch.crates-io]
 chrono = { path = "../.." }
 # The decoder's cbor-edn dependency accepts only Chrono 0.4.
-chrono04 = { package = "chrono", version = "0.4.47", registry = "cargo-upgrade" }
+chrono04 = { package = "chrono", version = "0.4.48", registry = "cargo-upgrade" }
 js-sys = { version = "0.3.109", registry = "cargo-upgrade" }
 proc-macro2 = { version = "1.0.111", registry = "cargo-upgrade" }
 quote = { version = "1.0.50", registry = "cargo-upgrade" }

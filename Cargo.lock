@@ -85,9 +85,9 @@ checksum = "37b2a672a2cb129a2e41c10b1224bb368f9f37a2b16b612598138befd7b37eb5"
 
 [[package]]
 name = "cc"
-version = "1.15.0"
+version = "1.16.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6bcc41d6ea6a5a81790848dd0b869637a838ca83a3947105d9d9e415cb25f915"
+checksum = "7739e4728d64ba8d226aaa7b43327ae0f9c96845bd55e846e2611132900b3be4"
 dependencies = [
  "find-msvc-tools",
  "shlex",
@@ -112,7 +112,7 @@ dependencies = [
  "arbitrary",
  "bincode",
  "defmt",
- "iana-time-zone",
+ "iana-time-zone-native",
  "js-sys",
  "num-traits",
  "pure-rust-locales",
@@ -217,27 +217,24 @@ dependencies = [
 ]
 
 [[package]]
-name = "iana-time-zone"
-version = "0.1.66"
-source = "sparse+https://cargo-upgrade.snoogans.dev/api/v1/crates/"
-checksum = "b427b4a048dd4ea8fffb46c6f7e85e3894c4faf351a116728877fabec378ff04"
-dependencies = [
- "android_system_properties",
- "core-foundation-sys",
- "iana-time-zone-haiku",
- "js-sys",
- "log",
- "wasm-bindgen",
- "windows-core",
-]
-
-[[package]]
 name = "iana-time-zone-haiku"
 version = "0.1.3"
 source = "sparse+https://cargo-upgrade.snoogans.dev/api/v1/crates/"
 checksum = "e665499e7c7ba53176f4aa77460ee7dadd64799e578d3ac5ef42082f06ffaa23"
 dependencies = [
  "cc",
+]
+
+[[package]]
+name = "iana-time-zone-native"
+version = "0.1.0"
+source = "sparse+https://cargo-upgrade.snoogans.dev/api/v1/crates/"
+checksum = "6f3d75a3669e53d74123b49b7e77bd8a54f5e691c4a9f7174334cfb07c3b71a8"
+dependencies = [
+ "android_system_properties",
+ "core-foundation-sys",
+ "iana-time-zone-haiku",
+ "windows-core",
 ]
 
 [[package]]
@@ -292,12 +289,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "log"
-version = "0.4.35"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
-
-[[package]]
 name = "memchr"
 version = "2.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -315,9 +306,9 @@ dependencies = [
 
 [[package]]
 name = "moto-rt"
-version = "0.17.9"
+version = "0.17.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4d8ec4efe5d19efe27a3457f7fabf6a9a68f4ea51b8bc21f7ec494f27e74d1ec"
+checksum = "366bae14c126f977fccc76f8cf3ffa49e1ad3b317b1f107ddea0ee66e90cf477"
 
 [[package]]
 name = "munge"

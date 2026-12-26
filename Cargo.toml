@@ -129,7 +129,8 @@ bincode = { version = "2.0.1", default-features = false, features = ["std", "ser
 wasm-bindgen = { version = "0.2.132", registry = "cargo-upgrade" }
 js-sys = { version = "0.3.109", registry = "cargo-upgrade" }
 wasm-bindgen-test = { version = "0.3.82", registry = "cargo-upgrade" }
-iana-time-zone = { version = "0.1.66", registry = "cargo-upgrade", features = ["fallback"] }
+# Keep the existing feature and import name. Unix lookup requires no JavaScript bindings.
+iana-time-zone = { package = "iana-time-zone-native", version = "0.1.0", registry = "cargo-upgrade", features = ["fallback"] }
 
 [patch.crates-io]
 chrono = { path = "." }
